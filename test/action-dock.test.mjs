@@ -526,7 +526,7 @@ await test('region-yanyu：资料选择视图复用 dock shadow，不再创建 b
   assert(!regionCode.includes('panel.id = REGION_PANEL_ID'), '不应再创建独立 #job-autofill-region-panel');
   assert(regionCode.includes('data-yy-region-view-body'), '选区视图应渲染进 dock shadow');
   assert(regionCode.includes('yanyuShowRegionView()'), '完成后应切到同一个 dock view');
-  assert(regionCode.includes('runRegionFill(state.refs, state.skippedHasValue, category, entry)'), '两种入口应共用同一个选区填入操作');
+  assert(regionCode.includes('runRegionFill(state.refs, state.skippedHasValue, category, entry, state.profile)'), '两种入口应共用同一个选区填入操作');
   assert(dockCode.includes('right:18px; bottom:18px; top:auto; left:auto;'), 'dock 默认定位应明确四轴');
   assert(!dockCode.includes(':host([data-region-active="true"]) { display:none'), '选区时不应整个 host 隐藏');
   assert(dockCode.includes("host.style.right = 'auto';") && dockCode.includes("host.style.bottom = 'auto';"), '拖动/恢复应成对清理 right/bottom');

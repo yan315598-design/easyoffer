@@ -16,7 +16,7 @@ if (!contentMainState) {
   contentMainState = { listenerBound: false, initDone: false };
   globalThis.__CAPYBARA_CONTENT_MAIN_STATE__ = contentMainState;
 }
-var contentMainVersion = chrome.runtime.getManifest?.()?.version_name || chrome.runtime.getManifest?.()?.version || 'development';
+var contentMainVersion = globalThis.chrome?.runtime?.getManifest?.()?.version_name || globalThis.chrome?.runtime?.getManifest?.()?.version || 'development';
 
 function publishSidePanel(message) {
   for (const port of contentMainState.sidePanelPorts || []) {
@@ -317,7 +317,7 @@ function guardFillProfileChange(notice) {
     (activeFillTask.profileId !== notice.activeProfileId || notice.changed)) cancelActiveFillTask();
 }
 function watchProfileChanges() {
-  if(contentMainState.profilePort || !chrome.runtime.connect) return;
+  if(contentMainState.profilePort || !globalThis.chrome?.runtime?.connect) return;
   try {
     const port=chrome.runtime.connect({name:'easyoffer-profile-events'});
     contentMainState.profilePort=port;

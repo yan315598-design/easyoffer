@@ -3,7 +3,7 @@
   "name": "易offer 网申填写助手",
   "short_name": "易offer",
   "version": "2.1.0",
-  "version_name": "2.1.0 (f15be8a35aab)",
+  "version_name": "2.1.0 (18a559bd1d7d)",
   "description": "易offer网申填写助手，支持一键、增量与选区填入、多简历管理和投递跟进。",
   "permissions": [
     "storage",

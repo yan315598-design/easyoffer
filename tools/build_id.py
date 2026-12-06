@@ -15,7 +15,7 @@ def build_id(root):
         for p in sorted((root/group).rglob('*'),key=lambda f:f.as_posix()):
             if not p.is_file(): continue
             data=p.read_bytes()
-            if p.suffix.lower() in {'.html','.css','.js','.json','.svg','.txt','.md'}:
+            if p.name.upper() in {'LICENSE','NOTICE'} or p.suffix.lower() in {'.html','.css','.js','.json','.svg','.txt','.md'}:
                 data=data.replace(b'\r\n',b'\n')
             h.update(p.relative_to(root).as_posix().encode()+b'\0'+hashlib.sha256(data).digest())
     return f"{version} ({h.hexdigest()[:12]})"
