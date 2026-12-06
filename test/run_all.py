@@ -18,6 +18,8 @@ def main():
 
     def run(command):
         name = Path(command[-1]).name
+        if name.startswith(("cross_", "audit_current_")):
+            command = [*command, "--repo", str(root)]
         try:
             result = subprocess.run(command, cwd=root, env=env, stdout=subprocess.PIPE,
                                     stderr=subprocess.STDOUT, encoding="utf-8", errors="replace", timeout=300)
