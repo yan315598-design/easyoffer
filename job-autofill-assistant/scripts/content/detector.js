@@ -167,35 +167,26 @@ var  SECTION_SHORT_ALIASES = {
   ]
 };
 
-function scoreAliasHit(hint, key) {
+function scoreAliasHit(hint, key, words) {
   if (!hint || !key) return 0;
   if (hint === key) return 1000 + key.length;
-  if (key.length <= 2) return 0;
+  if (key.length <= 2 || (/^[a-z]+$/.test(key) && !words.has(key))) return 0;
   if (hint.startsWith(key) || hint.endsWith(key)) return 600 + key.length * 12;
   if (hint.includes(key)) return 300 + key.length * 12;
   return 0;
 }
 
-function matchAliasTable(hint, table, bonus) {
-  let best = null;
-  let bestScore = 0;
+function rankFieldAliases(hint, table, raw) {
+  // Keep original word boundaries: the letters “tel” also occur in “Candidate Location”.
+  const tokens = String(raw || '').replace(/([a-z])([A-Z])/g, '$1 $2').toLowerCase().match(/[a-z]+/g) || [];
+  const words = new Set(tokens.flatMap((_, i) => [1,2,3,4].map(n => tokens.slice(i, i+n).join(''))));
   let normalized = normalizedAliasTables.get(table);
   if (!normalized) {
     normalized = table.map(([type, keys]) => [type, keys.map(hintKey)]);
     normalizedAliasTables.set(table, normalized);
   }
-  for (const [type, keys] of normalized) {
-    for (const key of keys) {
-      const hit = scoreAliasHit(hint, key);
-      if (!hit) continue;
-      const score = hit + (bonus || 0);
-      if (score > bestScore) {
-        bestScore = score;
-        best = type;
-      }
-    }
-  }
-  return bestScore >= 300 ? best : null;
+  return normalized.map(([type, keys]) => ({ type, score: Math.max(...keys.map(key => scoreAliasHit(hint, key, words))) }))
+    .filter(hit => hit.score > 0).sort((a, b) => b.score - a.score);
 }
 
 var normalizedAliasTables = new WeakMap();
@@ -213,7 +204,7 @@ var FIELD_EVIDENCE_CONFIDENCE = {
   extendedExact: 0.95,
   globalAlias: 0.95,  // 全局别名表（精确/前缀/包含分级计分）
   patternExact: 0.9,  // FIELD_PATTERNS 精确正则（label/placeholder/name/id 整段命中）
-  patternFuzzy: 0.75, // FIELD_PATTERNS 泛化正则（仅 label 部分命中）
+  patternFuzzy: 0.6, // FIELD_PATTERNS 泛化正则（仅 label 部分命中）
   autocomplete: 0.9,  // autocomplete 标准 token 精确命中
   inputType: 0.9
 };
@@ -272,17 +263,18 @@ function detectField(element) {
   if (acTokens.some((token) => SENSITIVE_AUTOCOMPLETE_TOKENS.has(token))) return null;
 
   features.section = nearestSectionKind(element);
-  const finish = (fieldType, via) => {
+  const finish = (fieldType, via, confidence, candidates = []) => {
     if (!fieldType) return null;
     return {
       fieldType: fieldType,
-      confidence: FIELD_EVIDENCE_CONFIDENCE[via] != null ? FIELD_EVIDENCE_CONFIDENCE[via] : 0.75,
+      confidence: confidence ?? FIELD_EVIDENCE_CONFIDENCE[via] ?? 0.75, candidates,
       via: via,
       evidence: collectFieldEvidence(element, features)
     };
   };
 
-  if (isMokaForm() && element.closest('[class*="apply-field-"]')) {
+  const qualifier = fieldOwnerHint(element, features);
+  if (!qualifier && isMokaForm() && element.closest('[class*="apply-field-"]')) {
     if (/^(年|月)$/.test(element.placeholder || '')) return null;
     const label = features.label;
     const block = element.closest('[data-nav-id]')?.getAttribute('data-nav-id');
@@ -318,13 +310,15 @@ function detectField(element) {
   }
   if (tecItem && (rawLabel === '宣讲城市' || rawLabel === '工作地点' && section !== 'work' ||
       element.type === 'radio' && /^(微博|知乎|豆瓣|小红书|b站)地址$/.test(rawLabel))) return null;
+  // Remove only interaction guidance, preserving meaningful qualifiers such as “最高学历（专业）”.
+  const semanticLabel = rawLabel.replace(/[（(](?:选项延迟|搜索后选择|输入后搜索|可多选|单选|必填|选填)[^）)]*[）)]\s*$/i, '').trim();
   const recordField = {
     '最高学历': 'highestDegree', '最高学历学校': 'highestSchool', '最高学历院校': 'highestSchool',
     '最高学历专业': 'highestMajor', '最高学历毕业日期': 'highestGraduation', '最高学历毕业时间': 'highestGraduation',
     '技能证书': 'certificates', '证书名称': 'certificates', '竞赛名称': 'extended:awards:name',
     '荣誉名称': 'extended:awards:name', '竞赛获奖等级': 'extended:awards:grade', '竞赛获奖时间': 'extended:awards:date',
     '技能类别': 'skillName', '技能名称': 'skillName', '国家地区': 'country', '国家/地区': 'country', '国家／地区': 'country'
-  }[rawLabel];
+  }[semanticLabel];
   if (recordField) return finish(recordField, 'sectionAlias');
   if (/^(掌握程度|熟练程度)$/.test(rawLabel)) {
     if (section === 'skill') return finish('skillProficiency', 'sectionAlias');
@@ -376,16 +370,42 @@ function detectField(element) {
       ? features.placeholder : rawLabel];
     if (key) return finish(`extended:${extendedSection}:${key}`, 'extendedExact');
   }
-  if (/^(证明人|推荐人).*(姓名|电话|手机|邮箱|单位|职位|职务|联系方式)$/.test(rawLabel)) return null;
+  // Person qualifiers take precedence over email/tel types, autocomplete and suffix aliases.
+  if (qualifier) {
+    const key = hintKey(qualifier);
+    const phone = /电话|手机|联系方式|phone|mobile|tel/.test(key);
+    const email = /邮箱|邮件|email/.test(key);
+    const name = /姓名|名字|name/.test(key);
+    if (/父亲|母亲|配偶|亲属|家属|家庭成员|familymember/.test(key)) {
+      if (email) return finish('unknown', 'unresolved_owner', 0);
+      if (phone) return finish('familyPhone', 'sectionAlias');
+      if (name) return finish('familyName', 'sectionAlias');
+      if (/工作单位|雇主|employer/.test(key)) return finish('familyEmployer', 'sectionAlias');
+      if (/职务|职位|position/.test(key)) return finish('familyPosition', 'sectionAlias');
+      if (/关系|relation/.test(key)) return finish('familyRelation', 'sectionAlias');
+      if (/年龄|age/.test(key)) return finish('familyAge', 'sectionAlias');
+    }
+    if (/紧急|emergency/.test(key)) {
+      if (email) return finish('unknown', 'unresolved_owner', 0);
+      if (phone) return finish('emergencyPhone', 'sectionAlias');
+      if (/关系|relation/.test(key)) return finish('emergencyRelation', 'sectionAlias');
+      if (name || /^(紧急联系人|紧急联络人|emergencycontact)$/.test(hintKey(features.label || features.placeholder))) return finish('emergencyContact', 'sectionAlias');
+    }
+    if (/导师|指导老师|advisor|supervisor/.test(key) && (name || /^(导师|指导老师)$/.test(key)) && section === 'edu')
+      return finish('extended:education:advisor', 'sectionAlias');
+    if (/证明人|推荐人|referee|reference/.test(key) && ['work','project'].includes(section) && !email) {
+      const target = phone ? 'referencePhone' : name ? 'referenceName' : '';
+      if (target) return finish('extended:' + extendedSection + ':' + target, 'sectionAlias');
+    }
+    if (!/内推码|推荐码|referralcode/.test(key)) return finish('unknown', 'unresolved_owner', 0);
+  }
 
   if (hint && /起止时间|起止日期|开始结束/.test(hint)) {
     if (section === 'campus' || section === 'campusActivity' || section === 'training') return null;
     if (section === 'work') return finish('workDateRange', 'dateHint');
     if (section === 'project') return finish('projectDateRange', 'dateHint');
-    if (section === 'birth') return finish('birthDate', 'dateHint');
-    if (section === 'certificate') return finish('certificateDate', 'dateHint');
     if (section === 'edu') return finish('eduDateRange', 'dateHint');
-    if (section !== 'family') return finish('eduDateRange', 'dateHint');
+    return finish('unknown', 'ambiguous_date', 0, ['eduDateRange', 'workDateRange', 'projectDateRange']);
   }
   if (hint && /开始时间|开始日期|起始时间|起始日期/.test(hint)) {
     if (section === 'work') return finish('workStartDate', 'dateHint');
@@ -400,21 +420,35 @@ function detectField(element) {
     if (section === 'certificate') return finish('certificateExpiryDate', 'dateHint');
   }
 
-  const familyHint = hint && /家庭成员|家属|亲属|直系|父亲姓名|母亲姓名|配偶姓名|家人姓名|familymember|relativename/.test(hint);
-  if (hint && (section === 'family' || familyHint) && SECTION_SHORT_ALIASES.family) {
-    const familyHit = matchAliasTable(hint, SECTION_SHORT_ALIASES.family, 80);
-    if (familyHit) return finish(familyHit, 'sectionAlias');
-  }
+  if (/^(开始|起始|结束|截止)(时间|日期)$/.test(hint))
+    return finish('unknown', 'ambiguous_date', 0);
 
-  if (hint && section && SECTION_SHORT_ALIASES[section]) {
-    const sectional = matchAliasTable(hint, SECTION_SHORT_ALIASES[section], 80);
-    if (sectional) return finish(sectional, 'sectionAlias');
-  }
-
+  const aliasDetection = (table, via) => {
+    const ranked = rankFieldAliases(hint, table, features.label || features.placeholder);
+    if (!ranked.length) return null;
+    const top = ranked[0];
+    if (ranked[1]?.score === top.score) return finish('unknown', 'ambiguous_alias', 0,
+      ranked.filter(hit => hit.score === top.score).map(hit => hit.type));
+    if (top.type === 'gpa' && section !== 'edu' && !/gpa|绩点|平均分/i.test(rawLabel)) return null;
+    return finish(top.type, via, top.score >= 1000 ? undefined : top.score >= 600 ? 0.77 : 0.6, [top.type]);
+  };
+  const familyHint = /家庭成员|家属|亲属|直系|父亲姓名|母亲姓名|配偶姓名|家人姓名|familymember|relativename/.test(hint);
   if (hint) {
-    let aliased = matchAliasTable(hint, FIELD_ALIASES, 0);
-    if (aliased === 'gpa' && section !== 'edu' && !/gpa|绩点|平均分/i.test(rawLabel)) aliased = null;
-    if (aliased) return finish(aliased, 'globalAlias');
+    const scoped = SECTION_SHORT_ALIASES[familyHint ? 'family' : section];
+    if (scoped) {
+      const hit = aliasDetection(scoped, 'sectionAlias');
+      if (hit) return hit;
+    }
+    const global = aliasDetection(FIELD_ALIASES, 'globalAlias');
+    if (global) {
+      if (global.confidence < 0.9 && !global.via.startsWith('ambiguous') && typeof EXTENDED_MAPPINGS !== 'undefined') {
+        const exact = Object.entries(EXTENDED_MAPPINGS).filter(([, map]) => Object.hasOwn(map, rawLabel))
+          .map(([section, map]) => 'extended:' + section + ':' + map[rawLabel]);
+        if (exact.length === 1) return finish(exact[0], 'extendedExact');
+        if (exact.length > 1) return finish('unknown', 'ambiguous_alias', 0, exact);
+      }
+      return global;
+    }
   }
 
   const patterns = Object.entries(FIELD_PATTERNS);
@@ -433,10 +467,10 @@ function detectField(element) {
   // 扩展资料精确 label 在核心精确规则之后、模糊规则之前执行，既保持旧协议，又避免泛匹配误伤。
   if (features.label && typeof EXTENDED_MAPPINGS !== 'undefined') {
     const label = String(features.label).trim();
-    for (const [section, mapping] of Object.entries(EXTENDED_MAPPINGS)) {
-      const key = mapping[label];
-      if (key) return finish(`extended:${section}:${key}`, 'extendedExact');
-    }
+    const candidates = Object.entries(EXTENDED_MAPPINGS).filter(([, map]) => Object.hasOwn(map, label))
+      .map(([section, map]) => 'extended:' + section + ':' + map[label]);
+    if (candidates.length === 1) return finish(candidates[0], 'extendedExact');
+    if (candidates.length > 1) return finish('unknown', 'ambiguous_alias', 0, candidates);
   }
 
   // 标准语义优先于复用的 name/id（例如联系方式使用 name="contact"）。
@@ -450,6 +484,7 @@ function detectField(element) {
   if (identifierMatch) return finish(identifierMatch, 'patternExact');
 
   for (const [fieldType, [, fuzzy]] of patterns) {
+    if (fieldType === 'phone' && !/手机|电话|\b(?:phone|telephone|tel|mobile)\b/i.test(rawLabel)) continue;
     if ((fieldType !== 'gpa' || isGpaField) && features.label && fuzzy?.test(features.label)) return finish(fieldType, 'patternFuzzy');
   }
   return null;
@@ -458,7 +493,20 @@ function detectField(element) {
 // 兼容旧调用：仅返回 fieldType
 function matchFieldType(element) {
   const detection = detectField(element);
-  return detection ? detection.fieldType : null;
+  return detection?.confidence >= FIELD_WRITE_MIN_CONFIDENCE ? detection.fieldType : null;
+}
+
+function fieldOwnerHint(element, features) {
+  const owner = /父亲|母亲|配偶|家属|亲属|家庭成员|familymember|导师|指导老师|推荐人|证明人|紧急联系人|紧急联络人|紧急联系|联络人|联系人|supervisor|advisor|referee|reference(?:contact|person|name|email|phone)|emergency.?contact/i;
+  const label = [features.label, features.placeholder, features.name, features.id].filter(Boolean).join(' ');
+  // A name/id can describe the owner even if the visible label is just “邮箱”.
+  if (/亲属回避|是否有亲属|亲属.*(?:任职|在职|在本公司|在我司)|relatives?.*employ/i.test(features.label || '')) return '';
+  if (owner.test(label)) return label.trim();
+  const group = element.closest?.('fieldset,section,[role="group"],[data-title]');
+  const title = group?.getAttribute('aria-label') || group?.getAttribute('data-title') ||
+    group?.querySelector(':scope > legend,:scope > h2,:scope > h3,:scope > [role="heading"],:scope > .section-title')?.textContent;
+  if (/家庭成员|亲属|家属/.test(title || '') && !/姓名|邮箱|手机|电话|职位|职务|关系|工作单位|年龄|email|phone|name/i.test(label)) return '';
+  return owner.test(title || '') ? title + ' ' + label : '';
 }
 
 function classifySectionTitle(text) {
@@ -509,26 +557,15 @@ function nearestSectionKind(el) {
       const isFormRow = prev.matches?.('input,textarea,select,label,button') || !!prev.querySelector?.('input,textarea,select,[role="combobox"]');
       const kind = isFormRow ? '' : classifySectionTitle(prev.textContent);
       if (kind) return kind;
+      if (!isFormRow && prev.matches?.('h1,h2,h3,h4,h5,legend,[role="heading"],.section-title,.layout-title')) return '';
       prev = prev.previousElementSibling;
     }
     const selfKind = classifySectionTitle(node.getAttribute && node.getAttribute('data-title'));
     if (selfKind) return selfKind;
+    if (node.matches?.('section,fieldset,form,[role="group"]')) break;
     node = node.parentElement;
   }
 
-  const top = el.getBoundingClientRect().top;
-  const heads = [...document.querySelectorAll('h2, h3, h4, legend, [class*="section-title"], [class*="group-title"], [class*="module-title"]')];
-  let best = '';
-  let bestDist = 1e9;
-  for (const h of heads) {
-    const t = h.getBoundingClientRect().top;
-    if (t <= top + 8) {
-      const d = top - t;
-      if (d < bestDist) {
-        bestDist = d;
-        best = h.textContent.trim();
-      }
-    }
-  }
-  return classifySectionTitle(best);
+  // A heading in a separate form/card, even if visually above this control, is not evidence of ownership.
+  return '';
 }

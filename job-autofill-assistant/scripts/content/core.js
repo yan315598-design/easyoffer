@@ -212,6 +212,64 @@ function writableBox(el) {
   return inner || el;
 }
 
+var FILL_CONTROL_SELECTOR = ['input:not([type])', ...['text','email','tel','number','date','month','url','search','radio'].map(type => 'input[type="' + type + '"]'),
+  'textarea','select','[role="combobox"]','[aria-haspopup="listbox"]','[contenteditable="true"]'].join(',');
+
+function discoverFillFields(root = document, onRoot) {
+  const fields = new Set();
+  const visit = scope => {
+    if (!scope || scope.closest?.('[id^="job-autofill-"],[inert],[hidden]')) return;
+    if (scope.nodeType !== 1) {
+      onRoot?.(scope);
+      if (scope.nodeType === 9 && scope !== document && typeof bindFillTargetEvents === 'function') bindFillTargetEvents(scope);
+    }
+    const scan = node => {
+      if (node.matches(FILL_CONTROL_SELECTOR)) {
+        const el = writableBox(node);
+        const wrapper = el.closest('.ant-select,.el-select,.rc-select,.semi-select,.arco-select,.ant-picker,.el-date-editor');
+        if (!el.disabled && !el.closest('fieldset:disabled,[inert],[aria-disabled=true],[id^="job-autofill-"],[role=listbox]') &&
+            (!el.readOnly || wrapper || isWidgetSelectTrigger(el) || isSelectWidget(el) || el.closest('.form-item--phoenix,.tec-date-picker,.el-cascader') || el.matches('.tec-cascade__input')) &&
+            !isIgnoredInput(el) && (isElementTrulyVisible(el) || isElementTrulyVisible(wrapper) ||
+            (el.type === 'radio' && isElementTrulyVisible(el.closest('label'))))) fields.add(el);
+      }
+      if (node.shadowRoot) visit(node.shadowRoot);
+      if (node.tagName === 'IFRAME' && isElementTrulyVisible(node)) {
+        try { if (node.contentDocument) visit(node.contentDocument); } catch { /* inaccessible frame */ }
+      }
+    };
+    if (scope.nodeType === 1) scan(scope);
+    const walker = (scope.ownerDocument || scope).createTreeWalker(scope, NodeFilter.SHOW_ELEMENT, {
+      acceptNode: node => node.id?.startsWith('job-autofill-') || node.matches('script,style,template,svg,[hidden],[inert],[role=listbox]') ? NodeFilter.FILTER_REJECT : NodeFilter.FILTER_ACCEPT
+    });
+    while (walker.nextNode()) scan(walker.currentNode);
+  };
+  visit(root);
+  return [...fields];
+}
+
+function observeFillChanges() {
+  const events = new AbortController(), dirty = new Set(), roots = new WeakSet(), observer = new MutationObserver(records => {
+    for (const m of records) {
+      if (m.target.closest?.('[id^="job-autofill-"],[role=listbox]')) continue;
+      if (m.type === 'attributes') dirty.add(m.target);
+      else for (const node of m.addedNodes) if (node.nodeType === 1) dirty.add(node);
+    }
+  });
+  return {watch(root) {
+    if (roots.has(root)) return;
+    roots.add(root);
+    root.addEventListener('load', event => { if (event.target.tagName === 'IFRAME') dirty.add(event.target); },
+      {capture:true, signal:events.signal});
+    observer.observe(root, {subtree:true,childList:true,attributes:true,attributeFilter:['hidden','aria-hidden','disabled','readonly','class','style']});
+  }, stop() { observer.disconnect(); events.abort(); }, take() {
+    const chunks = new Set([...dirty].filter(node => node.isConnected)); dirty.clear();
+    return [...new Set([...chunks].filter(node => {
+      for (let p = node.parentElement; p; p = p.parentElement) if (chunks.has(p)) return false;
+      return true;
+    }).flatMap(node => discoverFillFields(node, this.watch)))];
+  }};
+}
+
 function valueWithinFieldLimit(el, value) {
   const text = String(value);
   const maxLength = parseInt(el.getAttribute('maxlength') || '0', 10);
@@ -253,7 +311,7 @@ function getClosestLabelText(input) {
     const tecQuestion = cleanLabel(tecLabel?.textContent).replace(/[:：]$/, '').trim();
     if (tecQuestion) return tecQuestion;
     const labelledBy = (input.getAttribute('aria-labelledby') || '').split(/\s+/)
-      .map((id) => document.getElementById(id)?.textContent || '').join(' ');
+      .map((id) => input.getRootNode?.().getElementById?.(id)?.textContent || '').join(' ');
     const accessibleLabel = cleanLabel(labelledBy) || cleanLabel(input.getAttribute('aria-label'));
     if (accessibleLabel) return accessibleLabel;
     const antItem = input.closest('.ant-form-item');
@@ -262,7 +320,7 @@ function getClosestLabelText(input) {
       if (question) return question;
     }
     const label = input.labels?.[0] || input.closest('label') ||
-      (input.id ? document.querySelector(`label[for="${CSS.escape(input.id)}"]`) : null);
+      (input.id ? (input.getRootNode?.() || document).querySelector(`label[for="${CSS.escape(input.id)}"]`) : null);
     if (label) {
       const clone = label.cloneNode(true);
       clone.querySelectorAll('input, textarea, select, button').forEach((n) => n.remove());
@@ -277,7 +335,7 @@ function getClosestLabelText(input) {
       const cleaned = cleanLabel(titleEl && titleEl.textContent);
       // An input group can contain a country-code or document-type selector next to the labelled text input.
       const related = titleEl?.querySelector('label[for]') || (titleEl?.matches('label[for]') ? titleEl : null);
-      const linked = related?.htmlFor ? document.getElementById(related.htmlFor) : null;
+      const linked = related?.htmlFor ? (input.getRootNode?.() || document).getElementById(related.htmlFor) : null;
       if (cleaned && !(linked && linked !== input && input.closest('.ant-input-group-addon'))) return cleaned;
       const first = item.firstElementChild;
       const firstText = cleanLabel(first && first.textContent);
@@ -788,8 +846,8 @@ function isIgnoredInput(element, features) {
   if (element.closest('.el-cascader__dropdown, .tec-cascade__popper, .tec-select__popper, .phoenix-selectList, .constant-main-selector-container')) return true;
 
   const type = (element.type || '').toLowerCase();
-  if (type === 'password' || type === 'hidden') return true;
-  if (type === 'search' && !element.closest('.ant-select, .el-select, .rc-select, .semi-select, [class*="form-item"], [class*="form-field"]')) return true;
+  if (type === 'password' || type === 'hidden' || (element.form && (type === 'submit' || type === 'reset'))) return true;
+  if (type === 'search' && !isSelectWidget(element) && !element.closest('.ant-select, .el-select, .rc-select, .semi-select, [class*="form-item"], [class*="form-field"]')) return true;
 
   // 3. 搜索栏与全局检索框（如 BOSS/智联/猎聘/全网导航搜索）
   if (element.closest('form[role="search"], .search-form, .search-box, .search-bar, .search-wrap, .search-panel, .header-search, .navbar-search, .global-search, .search-container, .top-search, .search-input-box')) {
@@ -920,7 +978,7 @@ function fieldHasValue(el) {
     const option = el.options[el.selectedIndex];
     return !!option && !!el.value && !/^(请选择.*|请选择|please\s+select.*|select(?:\s.*)?|年|月|日|[-—]+)$/i.test(option.text.trim());
   }
-  if (el.closest('.el-select, .ant-select, .rc-select')) return !!widgetSelectCurrentValue(el);
+  if (isSelectWidget(el)) return !!widgetSelectCurrentValue(el);
   return Boolean((el.value || '').trim());
 }
 

@@ -1305,7 +1305,14 @@ async function ensureMokaEntries(profile, options) {
 // 年月控件的安全写入包装：单控件异常（节点失效/组件抛错）按失败返回，不阻断同组其余控件
 async function safeFillField(el, value, options) {
   try {
-    return await fillField(el, value, options);
+    const ok = await fillField(el, value, options);
+    if (options?.results) {
+      const row = options.results.find(item => item.element === el);
+      const update = {status: ok ? 'filled' : 'needs_review', reason: ok ? '' : el.getAttribute('data-easyoffer-write-reason') || 'write_failed_or_option_not_found', value};
+      if (row) Object.assign(row, update);
+      else options.results.push(fillResultEntry(el,null,update.status,update.reason,value));
+    }
+    return ok;
   } catch (error) {
     if (error?.name === 'AbortError') throw error;
     return false;
@@ -1357,7 +1364,8 @@ async function fillYearMonthWidgets(profile, options) {
   while (i < controls.length) {
     await waitForFillCheckpoint(options?.task);
     const el = controls[i];
-    const kind = nearestSectionKind(el) || 'edu';
+    const kind = nearestSectionKind(el);
+    if (!['edu','work','project','birth'].includes(kind)) { i++; continue; }
     let source = null;
     if (kind === 'birth') {
       source = parseYearMonth(profile.basicInfo?.birthDate);
@@ -1372,7 +1380,15 @@ async function fillYearMonthWidgets(profile, options) {
 
     const list = kind === 'work' ? work : kind === 'project' ? proj : edu;
     const idx = counters[kind] || 0;
-    const item = list[idx];
+    let item = list.length === 1 ? list[0] : null;
+    if (!item && list.length > 1) {
+      const module = repeatModules().find(mod => mod.root.contains(el));
+      const row = module && repeatRows(module).rows.find(r => r.root.contains(el));
+      if (row) {
+        const matches = repeatIdentityMatches(module, row, list);
+        if (matches.length === 1) item = matches[0];
+      }
+    }
     if (!item) {
       i++;
       continue;
@@ -1697,7 +1713,9 @@ async function fillBeisenRegion(input, value, options = {}) {
     // again after that update, including when the profile used the full path.
     await sleep(120);
     await waitForFillCheckpoint(options.task);
-    return !options.signal?.aborted && matches(displayed());
+    if (options.signal?.aborted || !matches(displayed())) return false;
+    confirmedControlWrites.set(input, { wanted: String(value), shown: normalizeRegionPath(displayed().join('')) });
+    return true;
   } finally {
     if (panel?.isConnected && isElementTrulyVisible(panel)) {
       const cancel = [...panel.querySelectorAll('.area-footer-button .phoenix-button__content')].find(node => node.textContent.trim() === '取消');

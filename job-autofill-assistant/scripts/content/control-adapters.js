@@ -20,8 +20,10 @@ function matchSelectOption(select, value) {
   let matched = exact[0];
   if (!matched && /^\d+$/.test(valStr)) {
     const num = parseInt(valStr, 10);
-    matched = opts.find((opt) => [opt.value, opt.text.trim()].some((text) =>
+    const numeric = opts.filter((opt) => [opt.value, opt.text.trim()].some((text) =>
       /^\d+[年月日]?$/.test(text) && parseInt(text, 10) === num));
+    if (numeric.length > 1) return null;
+    matched = numeric[0];
   }
   if (!matched) {
     const candidates = opts.filter((opt) => {
@@ -40,6 +42,23 @@ function matchSelectOption(select, value) {
     if (candidates.length === 1) matched = candidates[0];
   }
   return matched;
+}
+
+function nativeSelectMatches(select, value) {
+  const exact = !Array.isArray(value) && matchSelectOption(select, value);
+  if (exact) return [exact];
+  if (!select.multiple) return [];
+  const values = Array.isArray(value) ? value : String(value).split(/[,，;；、\n]/);
+  const matches = values.map(item => matchSelectOption(select, item));
+  return matches.length && matches.every(Boolean) ? [...new Set(matches)] : [];
+}
+
+var widgetSelectionEvidence = new WeakMap();
+var confirmedControlWrites = new WeakMap();
+
+function writeFailure(target, reason) {
+  target.setAttribute('data-easyoffer-write-reason', reason);
+  return false;
 }
 
 function setValue(element, value) {
@@ -63,14 +82,17 @@ function setValue(element, value) {
   }
 
   if (tagName === 'select') {
-    const matchedOpt = matchSelectOption(element, valStr);
-    if (matchedOpt) {
-      element.selectedIndex = matchedOpt.index;
-      matchedOpt.selected = true;
-      nativeSet(element, HTMLSelectElement.prototype, matchedOpt.value);
-    } else return false;
-    dispatchInputEvents(element, matchedOpt.value);
-    return element.value === matchedOpt.value;
+    const matches = nativeSelectMatches(element, value);
+    if (!matches.length) return writeFailure(element, 'dropdown_no_match');
+    if (element.multiple) {
+      for (const opt of matches) opt.selected = true;
+    } else {
+      nativeSet(element, HTMLSelectElement.prototype, matches[0].value);
+      element.selectedIndex = matches[0].index;
+      matches[0].selected = true;
+    }
+    dispatchInputEvents(element, element.value);
+    return matches.every(option => option.selected);
   }
 
   const proto = tagName === 'textarea' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
@@ -166,38 +188,52 @@ function isSelectWidget(el) {
   return !!wrap;
 }
 
-function visibleDropdownRoot(el) {
-  // aria-controls/aria-owns 指向的 body/portal 弹层优先；面板归属其他控件的跳过（残留/迟到弹层隔离）
-  const ids = `${el.getAttribute('aria-controls') || ''} ${el.getAttribute('aria-owns') || ''}`.trim().split(/\s+/).filter(Boolean);
-  for (const id of ids) {
-    const owned = document.getElementById(id);
-    // Ant virtualizes the visual rows and points aria-controls at a separate zero-sized list.
-    const panel = el.closest('.ant-select') && owned?.closest('.ant-select-dropdown') || owned;
-    if (panel && isElementTrulyVisible(panel) &&
-        !panel.matches('.ant-select-dropdown-hidden, .is-hidden, [aria-hidden="true"]') && claimDropdownPanel(panel, el)) return panel;
+function controlTree(el) {
+  return el.getRootNode?.() || el.ownerDocument || document;
+}
+
+var SELECT_PANEL_SELECTOR = '.ant-select-dropdown:not(.ant-select-dropdown-hidden), .el-select-dropdown, .rc-select-dropdown, .semi-select-option-list, .arco-select-popup, [role="listbox"], [class*="select-dropdown"], [class*="Select-Dropdown"]';
+
+function closeControlDropdown(el) {
+  const body = (el.ownerDocument || document).body;
+  if (!body) return;
+  for (const type of ['mousedown', 'mouseup', 'click']) {
+    body.dispatchEvent(new MouseEvent(type, { bubbles: true, composed: true }));
   }
-  if (ids.length && el.closest('.el-select')) return null;
-  const nodes = [...document.querySelectorAll(
-    '.ant-select-dropdown:not(.ant-select-dropdown-hidden), .el-select-dropdown, .rc-select-dropdown, .semi-select-option-list, .arco-select-popup, [role="listbox"], [class*="select-dropdown"], [class*="Select-Dropdown"]'
-  )].filter((d) => isElementTrulyVisible(d) && claimDropdownPanel(d, el) && !d.matches('.is-hidden, [aria-hidden="true"]'));
-  // 启发式选择器会同时命中面板与其子项（如 *select-dropdown* 也匹配选项 class），只保留最外层的可见面板
-  const visible = nodes.filter((node) => !nodes.some((other) => other !== node && other.contains(node)));
-  if (visible.length === 1) return visible[0];
-  if (visible.length > 1) {
-    const focused = visible.find((d) => d.contains(document.activeElement));
-    if (focused) return focused;
-    const elRect = el.getBoundingClientRect();
-    const scored = visible.map((d) => {
-      const dRect = d.getBoundingClientRect();
-      const horizOverlap = Math.max(0, Math.min(elRect.right, dRect.right) - Math.max(elRect.left, dRect.left));
-      const vertDist = Math.max(0, Math.max(elRect.top - dRect.bottom, dRect.top - elRect.bottom));
-      const z = parseInt(window.getComputedStyle(d).zIndex, 10) || 0;
-      return { d, score: (horizOverlap > 0 ? 1000 : 0) + z - vertDist };
-    });
-    scored.sort((a, b) => b.score - a.score);
-    return scored[0].d;
+}
+
+function visibleSelectPanels(el) {
+  const roots = [...new Set([controlTree(el), el.ownerDocument || document])];
+  const panels = roots.flatMap(root => [...root.querySelectorAll(SELECT_PANEL_SELECTOR)]).filter(node =>
+    !node.matches('[role="option"],.ant-select-item-option,.el-select-dropdown__item,[aria-hidden="true"],.is-hidden') &&
+    isElementTrulyVisible(node));
+  return [...new Set(panels)].filter(node => !panels.some(other => other !== node && other.contains(node)));
+}
+
+function visibleDropdownRoot(el, previous) {
+  const tree = controlTree(el);
+  const trigger = el.closest('[role="combobox"]') || el;
+  const ids = [el, trigger].flatMap(node => ['aria-controls', 'aria-owns'].map(name => node.getAttribute(name) || ''))
+    .join(' ').trim().split(/\s+/).filter(Boolean);
+  if (ids.length) {
+    const owned = ids.map(id => tree.getElementById?.(id)).filter(Boolean).map(node =>
+      el.closest('.ant-select') && node.closest('.ant-select-dropdown') || node);
+    const visible = [...new Set(owned)].filter(panel => isElementTrulyVisible(panel) &&
+      !panel.matches('.ant-select-dropdown-hidden, .is-hidden, [aria-hidden="true"]'));
+    return visible.length === 1 && claimDropdownPanel(visible[0], el) ? visible[0] : null;
   }
-  return null;
+  const shell = el.closest(SMART_FILL_WIDGET_CONTAINER_SELECTOR) || smartWidgetHeuristicShell(el) || trigger;
+  const visible = visibleSelectPanels(el);
+  const eligible = visible.filter(panel => {
+    if (panel.id) {
+      const owners = [...controlTree(panel).querySelectorAll('[aria-controls], [aria-owns]')].filter(node =>
+        [node.getAttribute('aria-controls'), node.getAttribute('aria-owns')].join(' ').trim().split(/\s+/).includes(panel.id));
+      if (owners.some(node => node !== el && node !== trigger && node !== shell)) return false;
+    }
+    return shell.contains(panel) || !previous?.has(panel) ||
+      (visible.length === 1 && trigger.getAttribute('aria-expanded') === 'true');
+  });
+  return eligible.length === 1 && claimDropdownPanel(eligible[0], el) ? eligible[0] : null;
 }
 
 // 下拉面板里的可点选项：可见且未禁用
@@ -216,9 +252,17 @@ function isHeuristicOptionCandidate(node) {
   return true;
 }
 
+function dropdownOptionLabel(option) {
+  const ids = (option.getAttribute('aria-labelledby') || '').trim().split(/\s+/).filter(Boolean);
+  const named = ids.map(id => controlTree(option).getElementById?.(id)?.textContent || '').join(' ').trim();
+  return named || option.getAttribute('aria-label')?.trim() ||
+    option.querySelector('.ant-select-item-option-content, .tec-select-dropdown__item-label')?.textContent?.trim() ||
+    option.textContent.trim();
+}
+
 function dropdownOptions(el, root = visibleDropdownRoot(el), expected, equals = optionTextEquals) {
   if (!root) return [];
-  const matchesValue = option => expected === undefined || equals(option.textContent, expected);
+  const matchesValue = option => expected === undefined || equals(dropdownOptionLabel(option), expected);
   const antOptions = root.matches('.ant-select-dropdown') ? root.querySelectorAll('.ant-select-item-option') : [];
   if (antOptions.length) return [...antOptions].filter(option => matchesValue(option) && selectableDropdownOption(option));
   // 主流组件库的选项节点优先；命中即返回，避免误伤
@@ -239,14 +283,14 @@ function tecSelectedLabel(el) {
 function tecDropdownPanel(el, selector, previous) {
   const open = panel => isElementTrulyVisible(panel) &&
     panel.getAttribute('aria-hidden') !== 'true' && !/\S+-leave-(?:active|to)\b/.test(panel.className);
-  const reference = document.getElementById(el.getAttribute('aria-controls') || '');
+  const reference = controlTree(el).getElementById?.(el.getAttribute('aria-controls') || '');
   if (reference?.matches(selector) && open(reference)) return reference;
-  const visible = [...document.querySelectorAll(selector)].filter(open);
+  const visible = [...controlTree(el).querySelectorAll(selector)].filter(open);
   const candidates = previous ? visible.filter(panel => !previous.has(panel)) : visible;
   return candidates.length === 1 && claimDropdownPanel(candidates[0], el) ? candidates[0] : null;
 }
 
-async function findAntVirtualOption(holder, findHit, isCurrent, opts) {
+async function findAntVirtualOption(holder, findHit, isCurrent, opts, deadline, ambiguous) {
   const signature = () => {
     const items = holder.querySelectorAll('.ant-select-item-option');
     return `${items[0]?.textContent}|${items[items.length - 1]?.textContent}`;
@@ -254,21 +298,74 @@ async function findAntVirtualOption(holder, findHit, isCurrent, opts) {
   const end = holder.scrollHeight - holder.clientHeight;
   const step = Math.max(1, Math.floor(holder.clientHeight * 0.85));
   let hit = findHit();
-  for (let offset = 0, pass = 0; !hit && pass < 12 && offset <= end; pass++) {
+  for (let offset = 0, pass = 0; !hit && Date.now() < deadline && pass < 12 && offset <= end; pass++) {
     await waitForFillCheckpoint(opts.task);
-    if (opts.signal?.aborted || !isCurrent() || !holder.isConnected) return null;
+    if (opts.signal?.aborted || !isCurrent() || !holder.isConnected || ambiguous()) return null;
     if (Math.abs(holder.scrollTop - offset) >= 1) {
       const before = signature();
       holder.scrollTop = offset;
       holder.dispatchEvent(new Event('scroll'));
       await waitFor(() => !isCurrent() || signature() !== before || findHit(),
-        { timeoutMs: 140, observe: holder, signal: opts.signal, task: opts.task });
+        { timeoutMs: Math.min(140, Math.max(0, deadline - Date.now())), observe: holder, signal: opts.signal, task: opts.task });
+      if (ambiguous()) return null;
       hit = findHit();
     }
     if (offset === end) break;
     offset = Math.min(offset + step, end);
   }
   return hit;
+}
+
+// ARIA virtual lists may reuse option nodes while scrolling. Keep the option's logical
+// position, inspect the bounded list, then re-find it before clicking.
+async function findAriaVirtualOption(holder, matchesForPanel, current, opts, deadline) {
+  const scoped = () => holder.isConnected && current() && !opts.signal?.aborted;
+  const start = holder.scrollTop;
+  const step = Math.max(1, Math.floor(holder.clientHeight * 0.85));
+  const rows = () => [...holder.querySelectorAll('[role="option"]')];
+  const key = option => option.getAttribute('aria-posinset') || option.getAttribute('data-index') ||
+    option.getAttribute('data-key') || option.id ||
+    String(Math.round(option.getBoundingClientRect().top - holder.getBoundingClientRect().top + holder.scrollTop));
+  const signature = () => rows().map(opt => key(opt) + ':' + dropdownOptionLabel(opt)).join('|');
+  const move = async offset => {
+    if (Math.abs(holder.scrollTop - offset) < 1) return;
+    const before = signature();
+    holder.scrollTop = offset;
+    holder.dispatchEvent(new Event('scroll'));
+    await waitFor(() => !scoped() || signature() !== before,
+      { timeoutMs: Math.max(0, Math.min(75, deadline - Date.now())), observe: holder, task: opts.task, signal: opts.signal });
+  };
+  let chosen = null, found = null;
+  try {
+    for (let offset = 0, pass = 0; pass < 16 && Date.now() < deadline; pass++) {
+      await waitForFillCheckpoint(opts.task);
+      if (!scoped()) return null;
+      await move(offset);
+      if (!scoped()) return null;
+      const hits = matchesForPanel();
+      if (hits.length > 1) return null;
+      if (hits.length) {
+        const id = key(hits[0]);
+        if (found && found.id !== id) return null;
+        found = { id, offset };
+      }
+      const end = Math.max(0, holder.scrollHeight - holder.clientHeight);
+      if (offset >= end) {
+        if (!found) return null;
+        await move(found.offset);
+        const last = matchesForPanel();
+        chosen = scoped() && last.length === 1 && key(last[0]) === found.id ? last[0] : null;
+        return chosen;
+      }
+      offset = Math.min(end, offset + step);
+    }
+    return null;
+  } finally {
+    if (!chosen && scoped() && holder.scrollTop !== start) {
+      holder.scrollTop = start;
+      holder.dispatchEvent(new Event('scroll'));
+    }
+  }
 }
 
 // 组件下拉写入：有界等待代替固定 180/60ms 盲等。
@@ -283,12 +380,12 @@ async function fillSelectWidget(el, value, options) {
   const openTimeoutMs = typeof opts.openTimeoutMs === 'number' ? opts.openTimeoutMs : 1200;
   const tecTrigger = el.closest('.tec-select__trigger');
   const wait = (condition, timeoutMs = openTimeoutMs) =>
-    waitFor(condition, { timeoutMs, signal, task: opts.task, observe: tecTrigger || el.closest('.el-select,.ant-select') ? document.body : null });
+    waitFor(condition, { timeoutMs, signal, task: opts.task, observe: controlTree(el).nodeType === 11 ? controlTree(el) : (el.ownerDocument || document).body });
   if (el.disabled) {
     const enabled = await wait(() => !el.disabled && el.isConnected);
     if (!enabled) return false;
   }
-  if (el.tagName === 'SELECT') return setValue(el, valStr);
+  if (el.tagName === 'SELECT') return setValue(el, value);
   if (el.closest('.phoenix-select')) return fillBeisenSelect(el, valStr, opts);
   if (el.closest('[class*="sd-Select-container-"]')) return fillMokaSelect(el, valStr, options);
   const session = beginWidgetDropdownSession();
@@ -296,24 +393,32 @@ async function fillSelectWidget(el, value, options) {
   // 已知组件库容器优先，自研组件（select/dropdown/combo + container/wrapper/trigger）其次
   const wrap = el.closest('.ant-select, .el-select, .rc-select, .semi-select, .arco-select') ||
     tecTrigger || smartWidgetHeuristicShell(el) || el;
-  const elementSelect = wrap.matches('.el-select');
   const label = getClosestLabelText(el);
   const equals = (text, value) => fieldOptionEquals(label, text, value);
   const selectedMatches = () => equals(widgetSelectCurrentValue(el), valStr);
   if (selectedMatches()) return true;
   const tecOpen = tecTrigger?.classList.contains('tec-select__trigger--focus');
   const tecPrevious = tecTrigger && !tecOpen
-    ? new Set([...document.querySelectorAll('.tec-select__popper')].filter(isElementTrulyVisible)) : null;
+    ? new Set([...controlTree(el).querySelectorAll('.tec-select__popper')].filter(isElementTrulyVisible)) : null;
   const search = wrap.querySelector('input') || (el.tagName === 'INPUT' ? el : null);
   const canSearch = search && !search.readOnly && !search.disabled && isSmartFillWritableInnerInput(search);
   const initialSearch = canSearch ? search.value : '';
-  const findHit = () => {
-    if (!session.isCurrent()) return null;
-    const panel = tecTrigger ? tecDropdownPanel(el, '.tec-select__popper', tecPrevious) : visibleDropdownRoot(el);
+  if (initialSearch.trim() && !SMART_FILL_PLACEHOLDER_OPTION_RE.test(initialSearch.trim()) && !opts.overwrite && !selectedMatches()) {
+    // An unfamiliar component can show a committed value directly in its editable input.
+    // Without proof that it is a disposable query, leave an existing value untouched.
+    return writeFailure(el, 'selection_unconfirmed');
+  }
+  const previousPanels = new Set(visibleSelectPanels(el));
+  const panelForTarget = () => tecTrigger ? tecDropdownPanel(el, '.tec-select__popper', tecPrevious) : visibleDropdownRoot(el, previousPanels);
+  const matchesForPanel = () => {
+    if (!session.isCurrent()) return [];
+    const panel = panelForTarget();
     const exact = dropdownOptions(el, panel, valStr);
-    if (exact.length) return exact.length === 1 ? exact[0] : null;
-    const equivalent = dropdownOptions(el, panel, valStr, equals);
-    return equivalent.length === 1 ? equivalent[0] : null;
+    return exact.length ? exact : dropdownOptions(el, panel, valStr, equals);
+  };
+  const findHit = () => {
+    const hits = matchesForPanel();
+    return hits.length === 1 ? hits[0] : null;
   };
   let searched = false;
   let confirmed = false;
@@ -327,26 +432,39 @@ async function fillSelectWidget(el, value, options) {
     }
 
     let hit;
-    if (elementSelect) {
-      const panel = await wait(() => visibleDropdownRoot(el));
-      if (!panel) return false;
+    if (canSearch) {
+      // Remote comboboxes may mount their portal only after the first input event.
+      const panel = panelForTarget() || await wait(panelForTarget, Math.min(openTimeoutMs, 100));
       hit = findHit();
-      if (!hit && !canSearch && panel.querySelector('[role="option"], .el-select-dropdown__item')) return false;
-    } else if (canSearch) {
-      const panel = await wait(() => tecTrigger ? tecDropdownPanel(el, '.tec-select__popper', tecPrevious) : visibleDropdownRoot(el));
-      if (!panel) return false;
-      hit = findHit();
-      if (wrap.matches('.ant-select') && !dropdownOptions(el, panel).length) searchTimeoutMs *= 2;
+      if (panel && wrap.matches('.ant-select') && !dropdownOptions(el, panel).length) searchTimeoutMs *= 2;
     } else {
-      const antPanel = wrap.matches('.ant-select') && await wait(() => {
-        const panel = visibleDropdownRoot(el);
-        return panel?.querySelector('.ant-select-item-option') && panel;
-      });
-      if (wrap.matches('.ant-select') && !antPanel) return false;
-      const holder = antPanel && antPanel.querySelector('.rc-virtual-list-holder');
-      hit = holder?.clientHeight && holder.scrollHeight > holder.clientHeight
-        ? await findAntVirtualOption(holder, findHit, session.isCurrent, opts) : antPanel ? findHit() : await wait(findHit);
-      if (!hit) return false;
+      const deadline = Date.now() + openTimeoutMs;
+      const remaining = () => Math.max(0, deadline - Date.now());
+      const panel = panelForTarget() || await wait(panelForTarget, remaining());
+      if (!panel) return writeFailure(el, 'dropdown_not_open');
+      const ready = () => {
+        const matches = matchesForPanel();
+        if (matches.length > 1) return { ambiguous: true };
+        const ant = panel.querySelector('.rc-virtual-list-holder');
+        if (ant?.clientHeight && ant.scrollHeight > ant.clientHeight) return { ant };
+        const list = panel.matches('[role="listbox"]') ? panel : panel.querySelector('[role="listbox"]');
+        if (list?.clientHeight && list.scrollHeight > list.clientHeight && list.querySelector('[role="option"]')) {
+          const rows = [...list.querySelectorAll('[role="option"]')];
+          // Ordinary overflow lists already have every option in DOM.
+          const virtual = rows.some(row => Number(row.getAttribute('aria-setsize')) > rows.length) ||
+            rows.reduce((height, row) => height + row.getBoundingClientRect().height, 0) < list.scrollHeight * 0.75;
+          if (virtual) return { list };
+        }
+        return matches.length === 1 && { hit: matches[0] };
+      };
+      const readyState = ready() || await wait(ready, remaining());
+      if (!readyState || readyState.ambiguous) return writeFailure(el, 'dropdown_no_match');
+      // The open deadline measures menu mounting, not navigation through an already mounted virtual list.
+      const scrollDeadline = Date.now() + Math.min(1600, Math.max(650, openTimeoutMs));
+      hit = readyState.ant ? await findAntVirtualOption(readyState.ant, findHit, session.isCurrent, opts, scrollDeadline, () => matchesForPanel().length > 1) :
+        readyState.list ? await findAriaVirtualOption(readyState.list, matchesForPanel, session.isCurrent, opts, scrollDeadline) :
+        readyState.hit;
+      if (!hit) return writeFailure(el, 'dropdown_no_match');
     }
     if (!hit && canSearch) {
       await waitForFillCheckpoint(opts.task);
@@ -360,21 +478,42 @@ async function fillSelectWidget(el, value, options) {
     if (hit) {
       await waitForFillCheckpoint(opts.task);
       if (!signal?.aborted && session.isCurrent() && hit.isConnected) {
-        hit.click();
-        confirmed = !!await wait(() => session.isCurrent() && selectedMatches(), 650);
+        const before = search?.value;
+        let changed = false;
+        const onChange = () => { changed = true; };
+        search?.addEventListener('change', onChange);
+        try {
+          hit.click();
+          confirmed = !!await wait(() => {
+            if (!session.isCurrent() || !el.isConnected) return false;
+            if (selectedMatches()) return true;
+            // Query text alone does not prove that the site selected an option.
+            if (search && equals(search.value, valStr) && (search.value !== before || changed ||
+                hit.getAttribute('aria-selected') === 'true' || hit.getAttribute('aria-checked') === 'true')) {
+              widgetSelectionEvidence.set(el, { search, shown: search.value, option: hit });
+              return selectedMatches();
+            }
+            return false;
+          }, 650);
+        } finally {
+          search?.removeEventListener('change', onChange);
+        }
       }
     }
-    return confirmed;
+    return confirmed || writeFailure(el, hit ? 'selection_unconfirmed' : panelForTarget() ? 'dropdown_no_match' : 'dropdown_not_open');
   } catch (error) {
     if (error?.name === 'AbortError') throw error;
     return false;
   } finally {
     if (session.isCurrent()) {
-      if (!confirmed && searched && search.isConnected) {
+      if (!confirmed && searched && search.isConnected && search.value === valStr) {
         nativeSet(search, HTMLInputElement.prototype, initialSearch);
         search.dispatchEvent(new InputEvent('input', { bubbles: true }));
       }
-      dismissOpenDropdownPanels();
+      if (el.getAttribute('aria-expanded') === 'true' || panelForTarget()) {
+        if (typeof KeyboardEvent === 'function') el.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', bubbles: true }));
+        if (panelForTarget()) closeControlDropdown(el);
+      }
     }
   }
 }
@@ -402,25 +541,63 @@ function radioGroup(el) {
     .filter(radio => radio.form === el.form) : [el];
 }
 
+function checkboxChoice(value, el) {
+  const v = String(value).trim();
+  if (/^(?:否|无|false|0|n|no)$/i.test(v)) return false;
+  if (/^(?:是|有|true|1|y|yes)$/i.test(v) || choiceCaption(el) === v || (el.value !== 'on' && el.value === v)) return true;
+  return null;
+}
+
+function groupedCheckboxMatches(el, value) {
+  const group = el.closest('.el-checkbox-group, .ant-checkbox-group, [role="group"], fieldset');
+  if (!group) return null;
+  const boxes = [...group.querySelectorAll('input[type="checkbox"]')].filter(box =>
+    box.closest('.el-checkbox-group, .ant-checkbox-group, [role="group"], fieldset') === group);
+  if (boxes.length < 2) return null;
+  // Never expand an ordinary form/fieldset into a batch of unrelated yes/no answers.
+  if (!group.matches('.el-checkbox-group, .ant-checkbox-group, [role="group"]') &&
+      (!el.name || boxes.some(box => box.name !== el.name))) return null;
+  const values = Array.isArray(value) ? value : String(value).split(/[,，;；、\n]/);
+  const hits = [];
+  for (const raw of values) {
+    const expected = String(raw).trim();
+    if (!expected) return [];
+    const found = boxes.filter(box => choiceCaption(box) === expected || (box.value !== 'on' && box.value === expected));
+    if (found.length !== 1 || found[0].disabled || isIgnoredInput(found[0])) return [];
+    hits.push(found[0]);
+  }
+  return [...new Set(hits)];
+}
+
+function radioMatches(radio, value) {
+  const caption = choiceCaption(radio);
+  return caption === value || caption.split(/[，,、]/)[0] === value || radio.value === value ||
+    (/^(是|有)$/.test(value) && /^(是|有)$/.test(caption)) ||
+    (/^(否|无)$/.test(value) && /^(否|无)$/.test(caption));
+}
+
 async function fillChoice(el, value) {
-  const val = String(value || '').trim();
+  const val = String(value ?? '').trim();
   if (!val) return false;
   if (el.type === 'checkbox') {
-    const on = !/^(否|无|false|0|n)$/i.test(val);
-    el.checked = on;
-    el.dispatchEvent(new Event('change', { bubbles: true }));
-    return true;
+    const grouped = groupedCheckboxMatches(el, value);
+    if (grouped) {
+      if (!grouped.length) return writeFailure(el, 'dropdown_no_match');
+      for (const checkbox of grouped) {
+        if (!checkbox.isConnected || checkbox.disabled) return writeFailure(el, 'selection_unconfirmed');
+        if (!checkbox.checked) checkbox.click();
+      }
+      return grouped.every(box => box.checked);
+    }
+    const on = checkboxChoice(value, el);
+    if (on === null) return writeFailure(el, 'dropdown_no_match');
+    if (el.checked !== on) el.click();
+    return el.checked === on;
   }
-  const group = radioGroup(el).filter(radio => !radio.disabled);
-  const hit = group.find((r) => {
-    const cap = choiceCaption(r);
-    return (cap && (cap === val || cap.split(/[，,、]/)[0] === val)) || String(r.value) === val;
-  }) || group.find(radio =>
-    (/^(是|有)$/.test(val) && /^(是|有)$/.test(choiceCaption(radio))) ||
-    (/^(否|无)$/.test(val) && /^(否|无)$/.test(choiceCaption(radio))));
-  if (!hit) return false;
-  hit.click();
-  return hit.checked;
+  const matches = radioGroup(el).filter(radio => !radio.disabled && radioMatches(radio, val));
+  if (matches.length !== 1) return false;
+  matches[0].click();
+  return matches[0].checked;
 }
 
 function elementDateParts(value) {
@@ -465,15 +642,15 @@ async function fillElementDate(el, value, opts = {}) {
   if (!precision) return false;
   if (!parts?.[precision - 1]) {
     markManual(el, `${value}（请确认完整日期）`);
-    return false;
+    return writeFailure(el, 'date_precision_required');
   }
   const [year, month, day] = parts;
   const matchesDate = () => dateValueMatches(el, parts, precision);
 
   const ownerId = el.getAttribute('aria-controls') || editor.getAttribute('aria-controls');
   const visiblePanel = () => {
-    const visible = ownerId ? [] : [...document.querySelectorAll('.el-picker-panel')].filter(isElementTrulyVisible);
-    const root = ownerId ? document.getElementById(ownerId) : (visible.length === 1 ? visible[0] : null);
+    const visible = ownerId ? [] : [...controlTree(el).querySelectorAll('.el-picker-panel')].filter(isElementTrulyVisible);
+    const root = ownerId ? controlTree(el).getElementById?.(ownerId) : (visible.length === 1 ? visible[0] : null);
     const panel = root?.matches('.el-picker-panel') ? root : root?.querySelector('.el-picker-panel');
     return isElementTrulyVisible(panel) && panel;
   };
@@ -548,7 +725,7 @@ async function fillElementDate(el, value, opts = {}) {
   } finally {
     if (visiblePanel()) {
       el.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', bubbles: true }));
-      dismissOpenDropdownPanels();
+      closeControlDropdown(el);
     }
     el.blur();
   }
@@ -571,11 +748,11 @@ async function fillElementCascader(el, value, opts = {}) {
     el.getAttribute('aria-expanded') === 'true' || widget.getAttribute('aria-expanded') === 'true';
   const wasExpanded = isExpanded();
   const previous = tec && !wasExpanded
-    ? new Set([...document.querySelectorAll('.tec-cascade__popper')].filter(isElementTrulyVisible)) : null;
+    ? new Set([...controlTree(el).querySelectorAll('.tec-cascade__popper')].filter(isElementTrulyVisible)) : null;
   const getPanel = () => {
     if (tec) return tecDropdownPanel(el, '.tec-cascade__popper', previous);
     const id = el.getAttribute('aria-controls') || widget.getAttribute('aria-controls') || widget.getAttribute('aria-describedby');
-    const associated = id && document.getElementById(id);
+    const associated = id && controlTree(el).getElementById?.(id);
     if (!associated || !isElementTrulyVisible(associated)) return null;
     return associated.matches('.el-cascader__dropdown') ? associated : associated.querySelector('.el-cascader__dropdown');
   };
@@ -654,7 +831,7 @@ async function fillElementCascader(el, value, opts = {}) {
       nativeSet(el, HTMLInputElement.prototype, searchValue);
       el.dispatchEvent(new InputEvent('input', { bubbles: true }));
     }
-    if (isExpanded() || getPanel()) dismissOpenDropdownPanels();
+    if (isExpanded() || getPanel()) closeControlDropdown(el);
     el.blur();
   }
 }
@@ -689,7 +866,9 @@ async function writeCompetitionName(input, value, options) {
       await wait(() => input.getAttribute('aria-invalid') !== 'true' && !group.classList.contains('ant-form-item-has-error'), 230);
     }
   }
-  return input.value === candidate;
+  if (input.value !== candidate) return false;
+  confirmedControlWrites.set(input, { wanted: String(value), shown: candidate.trim() });
+  return true;
 }
 
 function isBeisenPlainText(input) {
@@ -703,17 +882,14 @@ async function fillField(el, value, options) {
   const target = writableBox(el) || el;
   if (!target) return false;
   target.removeAttribute('data-easyoffer-write-reason');
-  if (!dateControlPrecision(target) && isBeisenDateInput(target)) {
-    return !isIgnoredInput(target) && await fillBeisenDate(target, value, options);
-  }
-  if (isBeisenRegionInput(target)) {
-    return !isIgnoredInput(target) && isSmartFillWritableInnerInput(target) && await fillBeisenRegion(target, value, options);
-  }
-  const written = await writeFieldControl(el, value, options);
+  const written = !dateControlPrecision(target) && isBeisenDateInput(target) ?
+    !isIgnoredInput(target) && await fillBeisenDate(target, value, options) :
+    isBeisenRegionInput(target) ?
+      !isIgnoredInput(target) && isSmartFillWritableInnerInput(target) && await fillBeisenRegion(target, value, options) :
+      await writeFieldControl(el, value, options);
   if (!written) return false;
-  if (target === document.activeElement) target.blur();
+  if (target === controlTree(target).activeElement) target.blur();
   if (!verifyFieldWrite(target, value, options?.forceWidget)) return false;
-  if (!dateControlPrecision(target) && !isWidgetSelectTrigger(target) && !options?.forceWidget) return true;
   if (options?.deferVerification) {
     options.deferVerification(target, Date.now() + 120);
     return true;
@@ -725,31 +901,41 @@ async function fillField(el, value, options) {
 }
 
 function verifyFieldWrite(target, value, forceWidget = false) {
-  if (!target.isConnected) {
-    target.setAttribute('data-easyoffer-write-reason', 'value_reset');
-    return false;
-  }
+  if (!target?.isConnected) return target ? writeFailure(target, 'target_replaced') : false;
   const precision = dateControlPrecision(target);
+  const proof = confirmedControlWrites.get(target);
+  const text = input => String(input ?? '').replace(/\r\n/g, '\n').trim();
+  let matches = true;
   if (precision) {
-    if (!dateValueMatches(target, elementDateParts(value), precision)) {
-      target.setAttribute('data-easyoffer-write-reason', 'value_reset');
-      return false;
-    }
+    matches = dateValueMatches(target, elementDateParts(value), precision);
+  } else if (target.tagName === 'SELECT') {
+    const intended = nativeSelectMatches(target, value);
+    matches = intended.length > 0 && intended.every(option => option.selected);
+  } else if (target.closest('.ant-picker')) {
+    matches = antDateCommitted(target, value);
+  } else if (isBeisenDateInput(target)) {
+    const shown = elementDateParts(beisenDateShown(target));
+    const expected = elementDateParts(value);
+    matches = !!shown && !!expected && beisenDateMatches(target, expected, shown[2] ? 3 : 2);
+  } else if (target.closest('.el-cascader') || target.matches('.tec-cascade__input') || isBeisenRegionInput(target)) {
+    const shown = target.closest('.el-cascader') ? target.value : widgetSelectCurrentValue(target);
+    matches = !!proof && proof.wanted === String(value) && !!shown && normalizeRegionPath(shown) === proof.shown;
+  } else if (target.type === 'radio') {
+    const chosen = radioGroup(target).filter(radio => radio.checked);
+    matches = chosen.length === 1 && radioMatches(chosen[0], String(value).trim());
+  } else if (target.type === 'checkbox') {
+    const grouped = groupedCheckboxMatches(target, value);
+    matches = grouped ? grouped.length > 0 && grouped.every(box => box.checked) : target.checked === checkboxChoice(value, target);
+  } else if (target.closest('.ant-select-auto-complete') && isXhsForm()) {
+    matches = text(target.value) === text(value);
   } else if (isWidgetSelectTrigger(target) || forceWidget) {
-    const selected = widgetSelectCurrentValue(target) || (target.closest('.el-cascader') ? target.value : '');
-    if (!String(selected || '').trim()) {
-      target.setAttribute('data-easyoffer-write-reason', 'value_reset');
-      return false;
-    }
-    if (isSelectWidget(target) && !fieldOptionEquals(getClosestLabelText(target), selected, value)) {
-      target.setAttribute('data-easyoffer-write-reason', 'value_reset');
-      return false;
-    }
+    const selected = widgetSelectCurrentValue(target);
+    matches = !!selected && fieldOptionEquals(getClosestLabelText(target), selected, value);
+  } else if (target.isContentEditable || target.matches('textarea,input')) {
+    const shown = target.isContentEditable ? target.textContent : target.value;
+    matches = text(shown) === text(value) || (proof?.wanted === String(value) && text(shown) === proof.shown);
   }
-  if (isBeisenPlainText(target) && target.value.trim() !== String(value).trim()) {
-    target.setAttribute('data-easyoffer-write-reason', 'value_reset');
-    return false;
-  }
+  if (!matches) return writeFailure(target, 'value_reset');
   if (target.getAttribute('aria-invalid') === 'true' || target.validity?.valid === false ||
       target.closest('.ant-form-item-has-error, .el-form-item.is-error, .tec-form-item.is-error')) {
     target.setAttribute('data-easyoffer-write-reason', 'validation_failed');
@@ -765,14 +951,19 @@ async function writeFieldControl(el, value, options) {
   if (isIgnoredInput(target)) return false;
   if (target !== el && !isSmartFillWritableInnerInput(target)) return false;
   if (target.closest('.el-date-editor')) return fillElementDate(target, value, options);
-  if (target.closest('.el-cascader') || target.matches('.tec-cascade__input')) return fillElementCascader(target, value, options);
+  if (target.closest('.el-cascader') || target.matches('.tec-cascade__input')) {
+    if (!await fillElementCascader(target, value, options)) return false;
+    const shown = target.closest('.el-cascader') ? target.value : tecSelectedLabel(target);
+    confirmedControlWrites.set(target, { wanted: String(value), shown: normalizeRegionPath(shown) });
+    return true;
+  }
   if (target.closest('.ant-picker')) return fillAntCalendar(target, value, options);
-  if (target.closest('.tec-date-picker')) return false;
+  if (target.closest('.tec-date-picker') && !dateControlPrecision(target)) return writeFailure(target, 'unsupported_control');
   if (target.type === 'date') {
     const parts = elementDateParts(value);
     if (!parts?.[2]) {
       markManual(target, `${value}（请确认具体日期）`);
-      return false;
+      return writeFailure(target, 'date_precision_required');
     }
     const normalized = parts.map((part, index) => String(part).padStart(index ? 2 : 4, '0')).join('-');
     return setValue(target, normalized) && target.value === normalized;
@@ -782,7 +973,7 @@ async function writeFieldControl(el, value, options) {
 
   const valueToFill = String(value);
   if (options?.forceWidget || isSelectWidget(target) || isYearControl(target) || isMonthControl(target)) {
-    return fillSelectWidget(target, valueToFill, options);
+    return fillSelectWidget(target, value, options);
   }
   if (target.readOnly || target.disabled) return false;
   if (isBeisenDocumentInput(target)) return writeBeisenDocumentNumber(target, valueToFill, options);
@@ -829,7 +1020,7 @@ async function fillSiteControl(input, value, options) {
   if (isBeisenRegionInput(input)) return fillBeisenRegion(input, value, options);
   if (input.closest('.phoenix-select') && isBeisenForm()) return fillBeisenSelect(input, value, options);
   const datePicker = input.closest('.phoenix-datePicker, .phoenix-datepicker, [class*="date-picker"], [class*="datePicker"]');
-  if (datePicker) return false; // 未知日期组件不能把文本写入当成控件提交。
+  if (datePicker && !dateControlPrecision(input)) return writeFailure(input, 'unsupported_control'); // 未知日期组件不能把文本写入当成控件提交。
   return fillField(input, value, options);
 }
 
@@ -899,9 +1090,14 @@ function widgetSelectCurrentValue(el) {
   }
   const text = String(item?.textContent || '').trim();
   if (text && !SMART_FILL_PLACEHOLDER_OPTION_RE.test(text)) return text;
+  const proof = widgetSelectionEvidence.get(el);
+  if (proof?.search.isConnected && proof.search.value === proof.shown &&
+      !(proof.option.isConnected && proof.option.getAttribute('aria-selected') === 'false')) return proof.shown;
   if (wrap.matches('.ant-select:not(.ant-select-auto-complete), .rc-select:not(.rc-select-auto-complete)')) return '';
   if (wrap.matches('.el-select') && !el.readOnly) return '';
-  const value = String(el?.value || '').trim();
+  if (!el.readOnly && (el.matches('input') || wrap.querySelector('input:not([readonly])'))) return '';
+  const value = String(el.matches('button,[role="combobox"]:not(input)') && !el.querySelector('input,[role="listbox"]') ?
+    el.textContent : el.value || '').trim();
   if (value && !SMART_FILL_PLACEHOLDER_OPTION_RE.test(value)) return value;
   return '';
 }

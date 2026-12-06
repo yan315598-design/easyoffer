@@ -136,6 +136,16 @@ body { font-size: 14px; }
 .sidebar-details summary { cursor: pointer; font-weight: 650; }
 .sidebar-details ul { display: grid; gap: 5px; padding-inline-start: 20px; margin: 7px 0; color: var(--yy-text-2); overflow-wrap: anywhere; }
 .sidebar-details a { color: var(--yy-primary-text); }
+.sidebar-details ul { list-style: none; padding: 0; max-height: 42vh; overflow-y: auto; }
+.sidebar-details li { display: grid; gap: 4px; border-bottom: 1px solid var(--yy-border); padding: 8px 0; }
+.sidebar-details li strong { color: var(--yy-text); }
+.issue-actions { display: flex; flex-wrap: wrap; gap: 5px; }
+.issue-actions button { color: var(--yy-primary-text); background: var(--yy-surface-2); border: 1px solid var(--yy-border); border-radius: 6px; padding: 4px 8px; }
+#issueNotice:empty { display: none; }
+#diagnosticDialog pre { max-height: 45vh; overflow: auto; font-size: 12px; }
+.fill-result-counts { font-size: 13px; font-weight: 600; color: var(--yy-text-2); margin: 0; }
+#retryPending { margin-bottom: 6px; padding: 6px; }
+.container[data-view="quick"] :is(#sidebarDetails,#diagnosticPreview,#fillResultCounts) { display: none; }
 .footer-bar { flex-wrap: wrap; }
 .footer-bar .btn { flex: none; padding-inline: 8px; }
 .visually-hidden { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }

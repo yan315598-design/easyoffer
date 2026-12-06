@@ -29,7 +29,7 @@ function isOfferLinkResumeForm() {
 }
 
 var REPEAT_FORM_FIELDS = 'input:not([type=hidden]):not([type=file]):not([type=button]):not([type=submit]),textarea,select,[role="combobox"],[contenteditable="true"]';
-var REPEAT_TITLE = 'h1,h2,h3,h4,h5,legend,[role="heading"],.section-title,.section-header,[class*="sectionTitle"],[class*="section-title"],[class*="module-title"]';
+var REPEAT_TITLE = 'h1,h2,h3,h4,h5,legend,[role="heading"],.section-title,.section-header,[class*="sectionTitle"],[class*="section-title"],[class*="module-title"],.layout-title';
 var REPEAT_ROW = 'tr,[data-entry-index],[data-record-id],.experience-item,.item-card,.repeat-row,.record-row,[class*="entry-row"],[class*="experience-item"],[class*="apply-fields-"]';
 var REPEAT_KINDS = {
   edu: ['education', 'school', ['school','major','degree','startDate']], work: ['workExperience','company',['company','position','startDate']],
@@ -199,15 +199,27 @@ function matchRepeatRows(module, rows, entries) {
   const assignments = new Map();
   const used = new Set();
   const blanks = [];
+  const claims = new Map();
   for (const row of rows) {
     const populated = row.fields.filter(field => fieldHasValue(field.input));
     if (!populated.length) { blanks.push(row); continue; }
     const matches = repeatIdentityMatches(module, row, entries);
-    if (matches.length === 1 && !used.has(matches[0])) { assignments.set(row, matches[0]); used.add(matches[0]); }
+    for (const entry of matches) {
+      if (!claims.has(entry)) claims.set(entry, []);
+      claims.get(entry).push({row, unique: matches.length === 1});
+    }
+  }
+  for (const [entry, claimants] of claims) {
+    if (claimants.length === 1 && claimants[0].unique) {
+      assignments.set(claimants[0].row, entry);
+      used.add(entry);
+    }
   }
   const remaining = entries.filter(entry => !used.has(entry));
-  for (const row of blanks) assignments.set(row, remaining.shift());
-  return { assignments, remaining, ambiguous: rows.some(row => !assignments.has(row) && !blanks.includes(row)) };
+  const ambiguous = rows.some(row => !assignments.has(row) && !blanks.includes(row));
+  // Unresolved populated rows may already represent any remaining record.
+  if (!ambiguous) for (const row of blanks) assignments.set(row, remaining.shift());
+  return { assignments, remaining, ambiguous };
 }
 
 function repeatAddControl(module, rows) {
@@ -249,6 +261,45 @@ async function* repeatFillFields(profile, detected, options) {
       for (const field of row.fields) bindings.set(field.input, { entry: assignments.get(row), key: field.key, module, row });
     }
     if (rows.length || remaining.length) plans.push({ module, rows, assignments, remaining, ambiguous, entries });
+  }
+  // Some portals omit module headings. Match repeated anchors to the surrounding row and
+  // already-visible identifiers before using a source record. Never add rows to an inferred group.
+  if (!options.explicitCards && !isMokaForm() && !isXhsForm() && !isBeisenForm()) {
+    for (const [kind, [section, anchor, identity]] of Object.entries(REPEAT_KINDS)) {
+      if (!Array.isArray(profile[section]) || profile[section].length < 2) continue;
+      const groups = new Map();
+      for (const field of detected) {
+        if (bindings.has(field.input) || field.detection.confidence < FIELD_WRITE_MIN_CONFIDENCE ||
+            field.input.closest('.tec-form-item, .tec-table') || duoyiTableField(field.input)) continue;
+        const key = repeatFieldKey(section, field.detection.fieldType);
+        if (!key) continue;
+        const root = field.input.closest('section,fieldset,form,[role="group"]') || field.input.getRootNode();
+        if (!groups.has(root)) groups.set(root, []);
+        groups.get(root).push(field);
+      }
+      for (const [root, candidates] of groups) {
+        const module = { root, section, anchor, identity, kind, label: '' };
+        const entries = repeatProfileEntries(module, profile);
+        const {fields, rows} = repeatRows(module, candidates);
+        const {assignments} = matchRepeatRows(module, rows, entries);
+        for (const field of fields) bindings.set(field.input, { key:field.key, module });
+        for (const row of rows) {
+          // A single blank anchor without a scoped heading does not identify one of several records.
+          const entry = rows.length > 1 || repeatRowIdentity(module, row).length ? assignments.get(row) : undefined;
+          for (const field of row.fields) bindings.set(field.input, { entry, key:field.key, module, row });
+        }
+      }
+    }
+  }
+  // A label such as “母亲姓名” identifies the member independently of profile or DOM order.
+  for (const field of detected) {
+    const key = repeatFieldKey('familyMembers', field.detection.fieldType);
+    if (!key) continue;
+    const role = getClosestLabelText(field.input).match(/父亲|母亲|配偶/)?.[0];
+    if (!role) continue;
+    const matches = (profile.familyMembers || []).filter(entry => familyRelationKey(entry?.relation) === role);
+    bindings.set(field.input, { ...(bindings.get(field.input) || {}), key,
+      module: {section:'familyMembers'}, entry: matches.length === 1 ? matches[0] : null });
   }
   for (const field of detected) yield { ...field, binding: bindings.get(field.input) };
   async function* followRow(module, anchor, entry) {

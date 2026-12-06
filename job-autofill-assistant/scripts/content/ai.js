@@ -121,7 +121,7 @@ async function aiSmartFill(profile, settings, options) {
         }
       } else {
           const filledLabels = [];
-          const applied = await applySmartFillAiItems(items, batches[i], fields, 'ai.smart_fill', { task, signal });
+          const applied = await applySmartFillAiItems(items, batches[i], fields, 'ai.smart_fill', { ...opts, task, signal });
           result.count += applied.count;
           filledLabels.push(...applied.labels);
 
@@ -167,6 +167,24 @@ async function aiStepByStepFill(profile) {
   try {
     cacheJobMetaFromPage();
     const fastFillRes = await fillForm(profile, { task, signal: task.controller.signal, mode: 'full' });
+    const writes = new Map();
+    const verifiedAI = async () => {
+      if (writes.size) await sleep(420);
+      await waitForFillCheckpoint(task);
+      let count = fastFillRes.filledCount;
+      const rows = fastFillRes.results;
+      for (const [input, write] of writes) {
+        const row = rows.find(item => item.element === input) || fillResultEntry(input, null, 'needs_review', '');
+        if (!rows.includes(row)) rows.push(row);
+        const kept = verifyFieldWrite(input, write.value);
+        row.status = kept && !write.draft ? 'filled' : 'needs_review';
+        row.reason = kept ? (write.draft ? 'ai_draft_review' : '') : 'value_reset';
+        if (row.status === 'filled') count++;
+      }
+      return { ...fastFillRes, count, filledCount:count,
+        reviewCount:rows.filter(row => row.status === 'needs_review').length,
+        failedCount:rows.filter(row => row.status === 'failed').length };
+    };
     task.stage = 'ai';
     task.currentLabel = '';
     syncFillTaskControls();
@@ -183,7 +201,7 @@ async function aiStepByStepFill(profile) {
     // AI 智能补填：用 AI 匹配本地字典识别不了、但资料中有明确值的标准字段
     let smartFillCount = 0;
     if (settings.aiSmartFill !== false) {
-      const smartFillRes = await aiSmartFill(profile, settings, { task, signal: task.controller.signal });
+      const smartFillRes = await aiSmartFill(profile, settings, { task, signal: task.controller.signal, onWrite:(el,value) => writes.set(el,{value}) });
       smartFillCount = smartFillRes.count;
     }
 
@@ -202,12 +220,10 @@ async function aiStepByStepFill(profile) {
 
     if (candidates.length === 0) {
       hideAiProgress();
-      if (fastFillRes.filledCount > 0 || smartFillCount > 0) {
-      }
-      showNotification(`标准字段已填充 ${fastFillRes.filledCount} 项` +
-        (smartFillCount ? `，AI 智能补填 ${smartFillCount} 项` : '') +
-        '，当前没有需要 AI 写的开放题', 'success');
-      return { count: fastFillRes.filledCount + smartFillCount };
+      const verified = await verifiedAI();
+      showNotification('已核对填入 ' + verified.filledCount + ' 项，待处理 ' + (verified.reviewCount + verified.failedCount) + ' 项',
+        verified.reviewCount || verified.failedCount ? 'warning' : 'success');
+      return verified;
     }
 
     showAiProgress(`准备解答 ${candidates.length} 道开放题…`);
@@ -258,7 +274,7 @@ async function aiStepByStepFill(profile) {
       if (fieldRef.fieldType === 'projectResponsibilities') {
         taskInstruction = `精准提取该项目中的个人职责，要求：
 1. 列出3-4条核心职责，每条单独一行，以动词开头（如"构建"、"负责"、"实现"）
-2. 每条职责必须包含：具体工作内容 + 使用的技术/方法 + 量化成果（如准确率、性能指标、处理量）
+2. 写明简历记载的动作和方法，只有资料提供数字时才引用数字
 3. 严格使用简历中该项目已有的内容，不得引用其他项目
 4. 保持专业技术描述，避免空洞表述
 示例格式：
@@ -283,12 +299,12 @@ async function aiStepByStepFill(profile) {
         taskInstruction = `列出该项目中的个人具体职责，要求：
 1. 写3-4条，每条单独一行，动词开头（构建/负责/实现/优化）
 2. 体现：做了什么 + 用什么技术 + 达到什么效果
-3. 必须有量化数据（准确率/延迟/并发量/数据规模等）
+3. 只有简历明确给出数字时才引用，保留原有口径
 4. 突出个人核心贡献，不写团队整体工作`;
       } else if (/成果|成就|难点/i.test(labelText)) {
         taskInstruction = `提炼该经历的核心成果，要求：
 1. 写2-3条量化成果，每条单独一行
-2. 必须包含具体数字（准确率90%、延迟降低50ms、QPS达500+等）
+2. 优先引用有来源的实际成果，资料未给出数字时用定性描述
 3. 体现技术难点攻克或业务指标提升
 4. 避免泛泛描述，每条都要有可验证的指标`;
       } else if (/自我评价|个人总结|个人优势/i.test(labelText)) {
@@ -333,7 +349,7 @@ async function aiStepByStepFill(profile) {
 核心要求：
 1. 只输出可直接填入输入框的正文内容，不要标题、序号前缀、markdown格式
 2. 必须严格基于提供的简历材料，不得虚构任何公司、岗位、技术或成果
-3. 如果是项目职责/工作职责字段，每条职责必须包含：动作+技术+量化成果
+3. 如果是项目职责/工作职责字段，只写对应经历里有依据的动作和成果，禁止虚构数字、职责或技术
 4. 避免空洞表述，每个关键点都要有具体支撑（技术栈、数据量、性能指标）
 5. 禁止跨项目混用内容，禁止把项目经历写成实习经历
 6. 输出要简洁专业，符合技术岗位招聘的表达习惯`;
@@ -353,6 +369,7 @@ async function aiStepByStepFill(profile) {
             const writeResult = await writeAndVerifyAiAnswer(fieldRef, answer);
             if (writeResult.success) {
               aiFilledCount++;
+              writes.set(writeResult.field,{value:writeResult.value,draft:true});
               writeResult.field.classList.add('job-autofill-ai-filled');
               if (typeof appLog !== 'undefined') {
                 const logLevel = qualityCheck.isGood ? 'success' : 'warn';
@@ -396,16 +413,13 @@ async function aiStepByStepFill(profile) {
     throwIfFillCancelled(task.controller.signal);
     hideAiProgress();
 
-    if (aiFilledCount > 0 || fastFillRes.filledCount > 0 || smartFillCount > 0) {
-    }
-
-    showNotification(`AI 助填完成：开放题 ${aiFilledCount} 项，基础字段 ${fastFillRes.filledCount} 项` +
-      (smartFillCount ? `，AI 智能补填 ${smartFillCount} 项` : '') +
-      (manualAnswerCount ? `；${manualAnswerCount} 项资料不足，请本人填写` : ''), manualAnswerCount ? 'warning' : 'success');
+    const verified = await verifiedAI();
+    showNotification('已核对填入 ' + verified.filledCount + ' 项，生成开放题草稿 ' + aiFilledCount +
+      ' 项。请在侧栏核对待处理内容。', verified.reviewCount || verified.failedCount || manualAnswerCount ? 'warning' : 'success');
     if (typeof appLog !== 'undefined') {
       appLog.success('content', 'ai.step_fill_done', `逐步解析完成，共解答 ${aiFilledCount} 项，AI 智能补填 ${smartFillCount} 项`, { url: location.href });
     }
-    return { count: fastFillRes.filledCount + aiFilledCount + smartFillCount };
+    return verified;
   } finally {
     aiFillRunning = false;
     finishActiveFillTask(task);

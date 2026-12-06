@@ -688,7 +688,7 @@ function showFillCompletion(tab, result) {
     if (details) feedback += `（其中${details}）`;
     if (!result.undoable) feedback += '。如需还原控件选项，请在网页上修改。';
     if (result.ai && result.aiConfigured === false) feedback += '。如需处理开放题，请在设置中配置 AI。';
-    showTaskFeedback('success', feedback);
+    showTaskFeedback(review ? 'warning' : 'success', feedback);
     updateLastUsed(result.profileId, result.completedAt);
   } else if (result.results?.length) {
     showTaskFeedback('warning', `没有新增填入，${pending.length} 项待人工核对${details ? '（其中' + details + '）' : ''}。可展开字段清单查看原因。`);

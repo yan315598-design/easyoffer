@@ -25,16 +25,7 @@ function publishSidePanel(message) {
 }
 
 function getFillPageSummary() {
-  const fields = new Set();
-  const selector = SMART_FILL_FIELD_SELECTOR + ', input[type="radio"], input[type="search"], [contenteditable="true"]';
-  for (const node of document.querySelectorAll(selector)) {
-    const field = writableBox(node);
-    const widget = field.closest('.ant-picker, .el-date-editor, ' + SMART_FILL_WIDGET_CONTAINER_SELECTOR);
-    if (field.disabled || field.closest('[aria-disabled="true"], fieldset:disabled') ||
-        (field.readOnly && !widget && !isSelectWidget(field)) || isIgnoredInput(field) ||
-        (!isElementTrulyVisible(field) && !isElementTrulyVisible(widget || (field.type === 'radio' && field.closest('label'))))) continue;
-    fields.add(field);
-  }
+  const fields = new Set(discoverFillFields(document, contentMainState.watchSummaryRoot));
   // Some resume editors start with empty repeatable sections, or just a resume attachment.
   const hasResumeForm = fields.size > 0 || [...document.querySelectorAll('input[type="file"]')].some(node =>
     !node.disabled && attachmentSlot(node) &&
@@ -55,17 +46,30 @@ function publishPageSummary() {
 function observeFillPageSummary() {
   if (contentMainState.pageObserver) return;
   let timer;
-  const observer = new MutationObserver(mutations => {
-    if (timer || mutations.every(mutation => mutation.target.closest?.('[id^="job-autofill-"]'))) return;
+  const schedule = () => {
+    if (timer) return;
     timer = setTimeout(() => {
       timer = null;
+      if (activeFillTask?.running) { schedule(); return; }
       publishPageSummary();
     }, 220);
+  };
+  const observer = new MutationObserver(mutations => {
+    if (!mutations.every(m => m.target.closest?.('[id^="job-autofill-"]'))) schedule();
   });
-  observer.observe(document.documentElement, { childList: true, subtree: true, attributes: true,
-    attributeFilter: ['disabled', 'readonly', 'hidden', 'aria-disabled', 'class', 'style', 'type'] });
+  const roots = new WeakSet(), events = new AbortController();
+  contentMainState.watchSummaryRoot = root => {
+    if (roots.has(root)) return;
+    roots.add(root);
+    observer.observe(root, {childList: true, subtree: true, attributes: true,
+      attributeFilter: ['disabled', 'readonly', 'hidden', 'aria-disabled', 'class', 'style', 'type']});
+    root.addEventListener('load', event => { if (event.target.tagName === 'IFRAME') schedule(); }, {capture: true, signal: events.signal});
+  };
+  contentMainState.watchSummaryRoot(document);
   contentMainState.pageObserver = () => {
     observer.disconnect();
+    events.abort();
+    contentMainState.watchSummaryRoot = null;
     clearTimeout(timer);
     contentMainState.pageObserver = null;
   };
@@ -133,6 +137,7 @@ async function applySidePanelRow(request, target) {
   const task = startActiveFillTask('quick-entry', 'incremental');
   if (!task) return { error: '请等当前填写任务结束。' };
   const signal = task.controller.signal;
+  const writes = [];
   let filled = 0;
   let pending = 0;
   try {
@@ -143,7 +148,12 @@ async function applySidePanelRow(request, target) {
           !root.contains(field.input) || !resolveFillTarget(field.input) || fieldHasValue(field.input) ||
           repeatFieldKey(module.section, detectField(field.input)?.fieldType) !== field.key ||
           fillTargetLabelDrifted(field.label, fillTargetLabelOf(field.input))) { pending++; continue; }
-      if (await fillField(field.input, field.value, { signal, task })) filled++;
+      if (await fillField(field.input, field.value, { signal, task })) writes.push(field);
+      else pending++;
+    }
+    if (writes.length) await sleep(450);
+    for (const field of writes) {
+      if (root.isConnected && root.contains(field.input) && verifyFieldWrite(field.input, field.value)) filled++;
       else pending++;
     }
     return { filled, pending };
@@ -155,6 +165,143 @@ async function applySidePanelRow(request, target) {
 function publishSidePanelTask() {
   if (!contentMainState.sidePanelPorts?.size) return;
   publishSidePanel({ kind: 'task', ...sidePanelTaskState() });
+}
+
+// DOM references, matching evidence and the previous attempted value stay in the
+// content script. The panel receives only a short-lived handle for this run.
+function panelFieldToken(node) {
+  if (!node) return '';
+  const ids = contentMainState.fieldIds ||= new WeakMap();
+  if (!ids.has(node)) ids.set(node, String(contentMainState.nextFieldId = (contentMainState.nextFieldId || 0) + 1));
+  return ids.get(node);
+}
+
+function panelRowAnchor(input) {
+  const target = input && {el: input, url: location.href};
+  const context = target && sidePanelRow(target);
+  return context && {root: context.row.root, label: context.label,
+    identity: JSON.stringify(repeatRowIdentity(context.module, context.row).map(({key, actual}) => [key, actual]))};
+}
+
+function panelPendingRow(run, row, index, proof) {
+  const field = row.element;
+  const anchor = field && run.anchors.get(field);
+  const required = Boolean(field?.required || field?.closest?.('[aria-required="true"],.is-required,.ant-form-item-required') ||
+    field?.closest?.('.form-item--phoenix,.ant-form-item,.el-form-item')?.querySelector('.form-item__required,.ant-form-item-required'));
+  const info = {id: String(index), label: row.label || '未命名字段', context: anchor?.label || '',
+    required, kind: field?.tagName === 'SELECT' || field?.getAttribute('role') === 'combobox' || (field && isSelectWidget(field))
+      ? 'select' : field?.tagName === 'TEXTAREA' ? 'textarea' : field?.type === 'date' || field?.type === 'month' ? 'date' : field ? 'field' : 'unknown',
+    status: row.status, reason: row.reason,
+    durationMs: Number.isFinite(row.durationMs) && row.durationMs >= 0 ? Math.round(row.durationMs) : null,
+    via: ['sectionAlias','globalAlias','dateHint','extendedExact','patternExact','patternFuzzy','autocomplete','inputType',
+      'unresolved_owner','ambiguous_alias','ambiguous_date','userCorrection'].includes(row.via) ? row.via : 'unknown'};
+  const retryReasons = /^(field_timeout|value_reset|validation_failed|write_failed_or_option_not_found|dropdown_no_match|dropdown_not_open|selection_unconfirmed)$/;
+  info.locatable = Boolean(field?.isConnected || proof);
+  info.retryable = Boolean(field?.isConnected && !proof && (typeof row.value === 'string' || typeof row.value === 'number') &&
+    String(row.value).trim() && row.confidence >= FIELD_WRITE_MIN_CONFIDENCE && retryReasons.test(row.reason));
+  run.issueEntries.set(info.id, {info, row, proof, anchor, label: field?.isConnected ? fillTargetLabelOf(field) : ''});
+  return info;
+}
+
+function panelIssueField(entry) {
+  const field = entry.row.element;
+  if (entry.proof) {
+    const item = beisenCurrentItem(entry.proof, {});
+    if (!item) return null;
+    if (!item.contains(field)) return item.querySelector('input:not([type=hidden]),textarea,select,.phoenix-select');
+  }
+  if (!field?.isConnected || fillTargetLabelDrifted(entry.label, fillTargetLabelOf(field))) return null;
+  if (entry.anchor) {
+    const current = panelRowAnchor(field);
+    if (!current || current.root !== entry.anchor.root || current.identity !== entry.anchor.identity) return null;
+  }
+  return field;
+}
+
+async function panelProfileDigest(profile) {
+  if (!profile) return '';
+  const {resumeFile, attachments, attachmentContents, ...source} = profile;
+  const data = profileForFilling(source);
+  delete data.lastUsedAt;
+  delete data.updatedAt;
+  // Canonicalise keys. Storage normalisation may reorder properties on a timestamp-only update.
+  const stable = (_key, value) => value && typeof value === 'object' && !Array.isArray(value)
+    ? Object.fromEntries(Object.keys(value).sort().map(key => [key, value[key]])) : value;
+  const canonical = JSON.stringify(data, stable);
+  if (!crypto.subtle) return canonical;
+  const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(canonical));
+  return Array.from(new Uint8Array(digest)).join('.');
+}
+
+async function actOnPanelIssue(request) {
+  const run = contentMainState.panelRun;
+  if (activeFillTask?.running || !run?.completion || run.url !== location.href || request.url !== run.url ||
+      request.requestId !== run.requestId || !run.completion.results?.some(row => row.id === request.id)) {
+    return {error: '任务或网页已变化，请重新填写。'};
+  }
+  const entry = run.issueEntries.get(request.id);
+  const input = entry && panelIssueField(entry);
+  if (!input || !isElementTrulyVisible(input)) return {error: '网页已更换该字段，请重新扫描。'};
+  if (request.operation === 'locate' || request.operation === 'quick') {
+    input.scrollIntoView({block: 'center', inline: 'nearest'});
+    input.focus({preventScroll: true});
+    const selected = setFillTargetFromElement(input);
+    if (request.operation === 'quick' && !selected) return {error: '已定位到网页，请手动选择该控件。'};
+    if (request.operation === 'quick') run.selectedIssue = {id: request.id, targetId: getFillTarget().id};
+    return {success: true};
+  }
+  if (request.operation !== 'retry' || !entry.info.retryable || request.profileId !== run.profileId) return {error: '当前资料已变化，请使用速查。'};
+  const active = await runtimeSend({action: 'getActiveProfile'}, 3000);
+  if (!active?.profile || active.profile.id !== run.profileId || !await run.profileDigest ||
+      await panelProfileDigest(active.profile) !== await run.profileDigest || activeFillTask?.running ||
+      run !== contentMainState.panelRun || run.url !== location.href || panelIssueField(entry) !== input ||
+      !resolveFillTarget(input) || fieldHasValue(input) || detectField(input)?.fieldType !== entry.row.fieldType) {
+    return {error: '字段已有内容或资料已变化，请在网页核对后使用速查。'};
+  }
+  const task = startActiveFillTask('retry', 'incremental');
+  if (!task) return {error: '另一个任务正在进行。'};
+  task.url = run.url;
+  task.currentLabel = entry.info.label;
+  task.undo = lastFillUndo?.url === task.url ? new Map(lastFillUndo.entries) : new Map();
+  const controller = task.controller;
+  const timer = setTimeout(() => controller.abort(), 8000);
+  try {
+    if (!(await fillField(input, entry.row.value, {signal: controller.signal, task}))) {
+      return {cancelled: controller.signal.aborted, error: '重试后网页仍未接受该值，可以用资料速查或手动选择。'};
+    }
+    await sleep(450);
+    if (controller.signal.aborted || location.href !== run.url || panelIssueField(entry) !== input ||
+        !verifyFieldWrite(input, entry.row.value)) return {cancelled: controller.signal.aborted, error: '网页未保留本次选择，请手动核对。'};
+    resolvePanelIssue(run, entry);
+    return {success: true};
+  } finally { clearTimeout(timer); finishActiveFillTask(task); }
+}
+
+function resolvePanelIssue(run, entry) {
+  const id = entry?.info.id;
+  const pending = run?.completion?.results?.find(row => row.id === id);
+  if (!pending || run !== contentMainState.panelRun) return;
+  if (entry.proof) {
+    const row = run.beisenRows.find(row => row.proof === entry.proof);
+    if (!row) return;
+    const item = beisenCurrentItem(row.proof, {});
+    if (!item) return;
+    row.status = 'filled';
+    row.reason = '';
+    row.proof.retained = false;
+    row.proof.expected = beisenCommittedResultValue(item,row.proof.label);
+    row.edited = false;
+    reconcileBeisenTextResult(run);
+    return;
+  }
+  run.otherCounts[pending.status]--;
+  run.otherCounts.filled++;
+  run.otherDetails = run.otherDetails.filter(row => row.id !== id);
+  run.completion.results = run.completion.results.filter(row => row.id !== id);
+  const count = pending.status === 'failed' ? 'failedCount' : 'reviewCount';
+  run.completion[count] = Math.max(0, (run.completion[count] || 0) - 1);
+  run.completion.filledCount++;
+  run.completion.revision = (run.completion.revision || 0) + 1;
 }
 
 // A React form can roll back a controlled input after the fill task has finished.
@@ -176,9 +323,9 @@ function reconcileBeisenTextResult(run) {
     const previous = byItem.get(key);
     if (!previous || beisenResultRank(row) > beisenResultRank(previous)) byItem.set(key, row);
   }
-  for (const {label, status, reason} of byItem.values()) {
+  for (const {info, status, reason} of byItem.values()) {
     totals[status] = (totals[status] || 0) + 1;
-    if (status === 'needs_review' || status === 'failed') details.push({label, status, reason});
+    if (status === 'needs_review' || status === 'failed') details.push({...info, status, reason});
   }
   const result = run.completion;
   if (result.filledCount === totals.filled && result.reviewCount === totals.needs_review &&
@@ -212,6 +359,7 @@ function sidePanelTaskState() {
     sequence: contentMainState.taskRevision,
     running: Boolean(task?.running), paused: Boolean(task?.paused), blocked: Boolean(task?.blockingDialog),
     taskId: task?.id, done: task?.done || 0, total: task?.total || 0, label: task?.currentLabel || '', stage: task?.stage,
+    skipToken: task?.running && !task.paused ? panelFieldToken(task.currentInput) : '',
     undoId: lastFillUndo?.url === location.href ? lastFillUndo.id : null,
     completion: !task?.running && run?.url === location.href ? run.completion : null,
     requestId: run?.url === location.href ? run.requestId : null
@@ -255,7 +403,8 @@ function startSidePanelFill(request) {
     for (const type of ['beforeinput', 'input', 'change', 'click', 'keydown']) document.addEventListener(type, stopCheckingEditedField, true);
   }
   const run = { requestId: request.requestId, profileId: request.profile.id, url: location.href,
-    mode: request.mode, ai: Boolean(request.ai), completion: null };
+    mode: request.mode, ai: Boolean(request.ai), completion: null, issueEntries: new Map(), startedAt: performance.now() };
+  run.profileDigest = panelProfileDigest(request.profile).catch(() => '');
   contentMainState.panelRun = run;
   const work = run.ai ? aiStepByStepFill(request.profile)
     : fillForm(request.profile, { mode: run.mode, completeRows: request.completeRows === true });
@@ -264,20 +413,30 @@ function startSidePanelFill(request) {
     // 侧栏只需要计数和核对提示，避免传输 DOM 元素或整份填写记录。
     const { filledCount, count, cancelled, error, manualFields, skippedCount, reviewCount, failedCount, aiConfigured } = result || {};
     run.completion = { filledCount: filledCount ?? count ?? 0, cancelled, error, manualFields,
-      skippedCount, reviewCount, failedCount, aiConfigured, results: (result?.results || [])
-        .filter(row => row.status === 'needs_review' || row.status === 'failed')
-        .map(({ label, status, reason }) => ({ label, status, reason })) };
+      skippedCount, reviewCount, failedCount, aiConfigured, durationMs: Math.round(performance.now() - run.startedAt), results: [] };
     run.beisenRows = [];
     run.otherCounts = {filled: run.completion.filledCount, needs_review: reviewCount || 0,
       skipped_has_value: skippedCount || 0, failed: failedCount || 0};
     run.otherDetails = [];
-    for (const row of result?.results || []) {
+    run.anchors = new WeakMap();
+    for (const module of repeatModules()) {
+      const {rows} = repeatRows(module);
+      rows.forEach((row, index) => {
+        const anchor = {root: row.root, label: `${module.label || '当前模块'} · 第 ${index + 1} 条`,
+          identity: JSON.stringify(repeatRowIdentity(module,row).map(({key,actual}) => [key,actual]))};
+        for (const {input} of row.fields) run.anchors.set(input,anchor);
+      });
+    }
+    for (const [index, row] of (result?.results || []).entries()) {
       const {label, status, reason} = row;
       const proof = beisenResultProofs.get(row);
+      const pending = status === 'needs_review' || status === 'failed';
+      const info = (pending || proof) && panelPendingRow(run, row, index, proof);
+      if (pending) run.completion.results.push(info);
       if (proof) {
-        run.beisenRows.push({proof, label, status, reason});
+        run.beisenRows.push({proof, info, label, status, reason});
         if (Object.hasOwn(run.otherCounts, status)) run.otherCounts[status]--;
-      } else if (status === 'needs_review' || status === 'failed') run.otherDetails.push({label, status, reason});
+      } else if (pending) run.otherDetails.push(info);
     }
   }, error => {
     run.completion = error.name === 'AbortError' || task?.controller.signal.aborted
@@ -314,8 +473,8 @@ function bindContentMessageListener() {
     setFillTargetFromElement(document.activeElement);
     publishSidePanelTarget();
     contentMainState.lastPageSummary = null;
-    publishPageSummary();
     observeFillPageSummary();
+    publishPageSummary();
     publishSidePanelTask();
     port.onDisconnect.addListener(() => {
       contentMainState.sidePanelPorts.delete(port);
@@ -362,10 +521,21 @@ function bindContentMessageListener() {
         sendResponse({ filled: false, reason: activeFillTask?.running ? 'task-running' : 'target-changed' });
         return false;
       }
-      fillTargetWithCopyValue(request.value).then(result => {
+      const run = contentMainState.panelRun;
+      const issue = run?.selectedIssue?.targetId === request.targetId ? run.issueEntries.get(run.selectedIssue.id) : null;
+      const task = startActiveFillTask('quick-field', 'incremental');
+      fillTargetWithCopyValue(request.value).then(async result => {
+        if (result.filled) {
+          await sleep(450);
+          if (request.url !== location.href || !verifyFieldWrite(target.el, request.value, target.kind === 'widget')) {
+            result = {filled: false, reason: target.el.getAttribute('data-easyoffer-write-reason') || 'value_reset'};
+          } else if (issue && panelIssueField(issue) === target.el) {
+            resolvePanelIssue(run, issue);
+          }
+        }
         publishSidePanelTarget();
         sendResponse(result);
-      });
+      }).catch(() => sendResponse({filled: false, reason: 'write-error'})).finally(() => finishActiveFillTask(task));
       return true;
     }
     if (request.action === 'sidePanelPreviewEntry' || request.action === 'sidePanelApplyEntry') {
@@ -384,6 +554,16 @@ function bindContentMessageListener() {
     }
     if (request.action === 'startSidePanelFill') {
       sendResponse(startSidePanelFill(request));
+      return false;
+    }
+    if (request.action === 'panelIssueAction') {
+      actOnPanelIssue(request).then(sendResponse).catch(() => sendResponse({error: '操作中断，请核对页面。'}));
+      return true;
+    }
+    if (request.action === 'skipFillField') {
+      const matches = request.taskId === activeFillTask?.id && request.token &&
+        request.token === panelFieldToken(activeFillTask?.currentInput);
+      sendResponse({success: Boolean(matches && skipActiveFillField())});
       return false;
     }
     if (request.action === 'queryFillTaskState') {
@@ -535,6 +715,7 @@ function init() {
     if (area !== 'local') return;
     if (changes.jobAutofillData) {
       const newData = changes.jobAutofillData.newValue;
+
       const theme = newData?.settings?.uiTheme;
       if (theme) applyFloatTheme(theme);
       if (newData?.profiles && newData?.activeProfileId) {

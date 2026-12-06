@@ -168,17 +168,28 @@
       <span id="taskFeedbackText" class="tf-text"></span>
       <button type="button" id="dismissTaskFeedback" aria-label="关闭填写提示" title="关闭填写提示">×</button>
     </div>
+    <p id="fillResultCounts" class="fill-result-counts" hidden></p>
     <details class="sidebar-details" id="sidebarDetails" hidden>
       <summary>查看待核对字段</summary>
       <ul></ul>
+      <button type="button" id="retryPending" hidden>重试可自动处理的空白项</button>
+      <p id="issueNotice" role="status"></p>
       <a href="../options/options.html#help-controls" data-workspace-link>下拉框与地区填写说明 ↗</a>
     </details>
+    <button type="button" id="diagnosticPreview" class="btn btn-soft" hidden>预览脱敏诊断</button>
+    <dialog id="diagnosticDialog" class="sidebar-preview" aria-labelledby="diagnosticHeading">
+      <h2 id="diagnosticHeading">本次填写诊断</h2>
+      <p>下方为完整文件内容，包含站点域名、计数、耗时、控件类型、匹配规则与失败环节。你可以检查后再保存。</p>
+      <pre tabindex="0"></pre>
+      <form method="dialog"><button>关闭</button><button type="button" id="diagnosticSave">保存 JSON</button></form>
+    </dialog>
     <div class="sidebar-task-controls" id="sidebarTaskControls" hidden>
       <div class="sidebar-task-progress">
         <span id="fillProgressText" role="status"></span>
         <progress id="fillProgress" aria-label="填写进度"></progress>
       </div>
       <button type="button" id="sidebarPause" class="btn btn-soft">暂停</button>
+      <button type="button" id="sidebarSkip" class="btn btn-soft" disabled>跳过此项</button>
       <button type="button" id="sidebarCancel" class="btn btn-soft">取消任务</button>
     </div>
     <button type="button" id="sidebarUndo" class="btn btn-soft" title="恢复本轮写入的普通文本字段。下拉、日期和新增条目请自行核对。" hidden>撤销本轮文本填入</button>

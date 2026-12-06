@@ -11,7 +11,39 @@ const Sidebar = (() => {
   let openRecord = '';
   let catalogProfileId = '';
   let previewSession = null;
+  // Only remember explicit recommendations. Hash labels/context and never store a résumé value.
+  let preferenceKey = '', preferenceVersion = 0;
+  const prefStore = 'easyoffer.quickMapping.v1';
+  function storedPreferences() {
+    try { const value = JSON.parse(localStorage.getItem(prefStore) || '[]'); return Array.isArray(value) ? value : []; }
+    catch { return []; }
+  }
+  async function signature(parts) {
+    const bytes = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(JSON.stringify(parts)));
+    return Array.from(new Uint8Array(bytes), b => b.toString(16).padStart(2,'0')).join('');
+  }
+  async function refreshPreference() {
+    const version = ++preferenceVersion;
+    preferenceKey = '';
+    if (!target?.label || !tab?.url || !/^https?:/.test(tab.url) || target.partyStatus !== undefined) return;
+    const key = await signature([new URL(tab.url).origin, target.section || '', target.kind, target.label]);
+    if (version !== preferenceVersion) return;
+    preferenceKey = key;
+    drawCandidates();
+  }
+  async function savePreference(key, group, item) {
+    const section = group.section || group.title;
+    const hash = await signature([section, item.key || item.label]);
+    if (!key || key !== preferenceKey) return;
+    const prefs = storedPreferences().filter(p => p.key !== key);
+    try { localStorage.setItem(prefStore, JSON.stringify([...prefs,{ key, hash }].slice(-80))); }
+    catch { return; }
+    drawCandidates();
+  }
   let lastResult = null;
+  let diagnostic = null;
+  let batchRetry = false;
+  let skipToken = '';
   let taskRunning = false;
   let currentTaskId = null;
   let completionShown = null;
@@ -26,6 +58,7 @@ const Sidebar = (() => {
       clearNotices();
     }
     target = next;
+    void refreshPreference();
     const box = el('quickTarget');
     const restricted = tab && (!tab.url || ContentReady.isRestrictedUrl(tab.url));
     box.classList.toggle('has-target', Boolean(next));
@@ -131,7 +164,7 @@ const Sidebar = (() => {
     }
     const controls = makeElement('div', '', 'sidebar-value-actions');
     if (!group.copyOnly && !item.copyOnly) {
-      const write = makeButton('填入', () => writeValue(item, write));
+      const write = makeButton('填入', () => writeValue(item, write, group));
       write.dataset.write = '';
       write.disabled = !target || taskRunning;
       write.setAttribute('aria-label', '填入' + item.label);
@@ -214,6 +247,26 @@ const Sidebar = (() => {
     const list = el('quickCandidates');
     const candidates = recommended(Object.values(catalog).flat());
     list.replaceChildren(...candidates.map(group => renderRecord(group, false)));
+    const key = preferenceKey, pref = key && storedPreferences().find(p => p.key === key);
+    if (pref) {
+      const box = makeElement('section', '', 'sidebar-record');
+      const forget = makeButton('忘记此关联', () => {
+        localStorage.setItem(prefStore, JSON.stringify(storedPreferences().filter(p => p.key !== key)));
+        drawCandidates();
+      });
+      box.append(makeElement('strong','本站记住的资料字段'), forget);
+      // A remembered field never identifies a person or a record. Present each matching record for manual choice.
+      const groups = Object.values(catalog).flat().filter(g => !g.copyOnly && (!target?.section || g.section === target.section));
+      void Promise.all(groups.map(async group => {
+        const items = await Promise.all(group.items.filter(i => !i.copyOnly).map(async item =>
+          await signature([group.section || group.title, item.key || item.label]) === pref.hash ? item : null));
+        return {...group, items:items.filter(Boolean)};
+      })).then(groups => {
+        if (preferenceKey !== key || !box.isConnected) return;
+        for (const group of groups.filter(g => g.items.length)) box.append(renderRecord(group,false));
+      });
+      list.prepend(box);
+    }
     if (target && !candidates.length) {
       list.append(makeElement('p', '当前简历没有匹配的资料，可在下方搜索或浏览。', 'sidebar-empty'));
     }
@@ -331,7 +384,7 @@ const Sidebar = (() => {
     }
   }
 
-  async function writeValue(item, button) {
+  async function writeValue(item, button, group) {
     const selected = target;
     const sourceTab = tab;
     const notice = actionNotice(button);
@@ -347,9 +400,18 @@ const Sidebar = (() => {
       notice.textContent = result?.filled ? `已将「${item.label}」填入「${result.label}」。`
         : result?.reason === 'task-running' ? '请等当前填入任务结束，再补填这个字段。'
         : result?.reason === 'needs-full-date' ? '这个字段需要完整日期。请在「我的简历」补上具体日后重试。'
-        : result?.reason === 'value_reset' ? '网页清空或更改了刚选的值，请手动核对。'
+        : ['value_reset','selection_unconfirmed'].includes(result?.reason) ? '网页没有保留刚填入的值，请手动核对。'
         : result?.reason === 'validation_failed' ? '网页未接受这个值，请检查格式或字数限制。'
         : '这个字段未能填入。请重新选择字段，或复制后手动填写。';
+      if (result?.filled && preferenceKey && group && (!selected.section || selected.section === group.section)) {
+        const key = preferenceKey;
+        const remember = makeButton('在本站记住此关联', async () => {
+          if (selected.id !== target?.id || key !== preferenceKey) return;
+          await savePreference(key,group,item);
+          remember.remove();
+        });
+        notice.append(' ', remember);
+      }
     } catch (error) {
       notice.textContent = friendlyTabError(error);
     } finally {
@@ -359,6 +421,10 @@ const Sidebar = (() => {
 
   function clearResult() {
     lastResult = null;
+    diagnostic = null;
+    el('fillResultCounts').hidden = true;
+    el('diagnosticPreview').hidden = true;
+    if (el('diagnosticDialog').open) el('diagnosticDialog').close();
     el('sidebarResult').hidden = true;
     el('sidebarDetails').hidden = true;
     el('sidebarDetails').open = false;
@@ -367,6 +433,15 @@ const Sidebar = (() => {
   function showDetails(origin, result) {
     if (!samePage(origin, tab)) return;
     const reasons = { value_reset: '网页清空或改写了刚填入的内容', validation_failed: '网页校验未通过',
+      page_changed_again: '网页仍在增加字段，可增量补填', field_timeout: '等待网页响应超时', user_skipped: '已手动跳过', field_skipped: '已手动跳过',
+      dropdown_not_open: '下拉列表未打开', dropdown_no_match: '列表中没有可确认的匹配选项',
+      target_replaced: '网页重建了此字段，请重新选择', ai_draft_review: 'AI 草稿已写入，请核对内容',
+      ambiguous_alias: '多个简历字段都可能匹配，请选择资料',
+      dropdown_not_opened: '选项列表未打开', dropdown_timeout: '等待选项列表超时',
+      option_list_unavailable: '网页未显示可选列表', option_not_found: '列表中未找到对应选项',
+      option_not_committed: '网页未接受选中的选项', selection_unconfirmed: '网页未确认选择',
+      ambiguous_owner: '无法确认资料属于哪位联系人', unresolved_owner: '无法确认资料属于哪位联系人',
+      ambiguous_date: '无法确认日期所属经历',
       beisen_text_unconfirmed: '网页没有确认这项文本，请在页面核对',
       control_replaced: '网页重建了此字段，请核对当前值',
       date_precision_required: '需要完整日期', record_ambiguous: '无法确认对应条目', unrecognized_field: '字段未识别',
@@ -379,19 +454,95 @@ const Sidebar = (() => {
       dependent_option_unconfirmed: '请先核对本行语种和考试', political_status_unconfirmed: '请先核对网页党派与简历政治面貌',
       beisen_control_mismatch: '网页未确认与简历匹配的选项',
       write_failed_or_option_not_found: '控件未接受或未找到匹配选项' };
-    const labels = new Set([
-      ...(Array.isArray(result.manualFields) ? result.manualFields : []),
-      ...(Array.isArray(result.results) ? result.results.filter(row =>
-        ['needs_review', 'failed'].includes(row.status) && row.label)
-        .map(row => reasons[row.reason] ? `${row.label} · ${reasons[row.reason]}` : row.label) : [])
-    ].filter(Boolean));
+    const rows = (result.results || []).filter(row => ['needs_review', 'failed'].includes(row.status));
+    const mentioned = new Set(rows.map(row => row.label));
+    const notes = (result.manualFields || []).filter(note => note && !mentioned.has(note));
+    const skipped = rows.filter(row => row.reason === 'user_skipped').length;
+    const counts = el('fillResultCounts');
+    counts.hidden = false;
+    counts.textContent = [`已填入 ${result.filledCount || 0}`, `保留原值 ${result.skippedCount || 0}`,
+      `需核对 ${rows.length - skipped}`, skipped ? `手动跳过 ${skipped}` : ''].filter(Boolean).join(' · ');
+    const safeKinds = ['select', 'date', 'textarea', 'field'];
+    const safeRules = ['sectionAlias','globalAlias','dateHint','extendedExact','patternExact','patternFuzzy','autocomplete','inputType',
+      'unresolved_owner','ambiguous_alias','ambiguous_date','userCorrection'];
+    const stage = reason => {
+      if (['dropdown_not_open','dropdown_not_opened','option_list_unavailable','dropdown_timeout'].includes(reason)) return 'open_list';
+      if (['option_not_found','dropdown_no_match'].includes(reason)) return 'match_option';
+      if (['selection_unconfirmed','value_reset','target_replaced','control_replaced','validation_failed'].includes(reason)) return 'verify';
+      if (['unresolved_owner','record_ambiguous','unrecognized_field','ambiguous_alias','ambiguous_date','low_confidence'].includes(reason)) return 'identify';
+      if (reason === 'no_profile_value') return 'source';
+      return 'unknown';
+    };
+    diagnostic = {version: 1, hostname: new URL(origin.url).hostname,
+      durationMs: Number.isFinite(result.durationMs) ? result.durationMs : null,
+      filled: result.filledCount || 0, kept: result.skippedCount || 0, pending: rows.length,
+      fields: rows.map(row => ({kind: safeKinds.includes(row.kind) ? row.kind : 'unknown',
+        required: row.required === true, durationMs: Number.isFinite(row.durationMs) ? Math.round(row.durationMs) : null,
+        via: safeRules.includes(row.via) ? row.via : 'unknown', stage: stage(row.reason),
+        reason: Object.hasOwn(reasons, row.reason) ? row.reason : 'unknown'}))};
+    el('diagnosticPreview').hidden = false;
     const details = el('sidebarDetails');
-    details.hidden = labels.size === 0;
-    details.querySelector('ul').replaceChildren(...Array.from(labels, label => {
+    const wasHidden = details.hidden;
+    details.hidden = !rows.length && !notes.length;
+    details.querySelector('summary').textContent = `待处理字段（${rows.length + notes.length}）`;
+    if (!details.hidden && (wasHidden || !result.revision)) details.open = true;
+    const totals = new Map(), seen = new Map();
+    const rowKey = row => JSON.stringify([row.context || '', row.label]);
+    for (const row of rows) totals.set(rowKey(row), (totals.get(rowKey(row)) || 0) + 1);
+    const entries = rows.map(row => {
+      const key = rowKey(row), nth = (seen.get(key) || 0) + 1;
+      seen.set(key, nth);
+      const name = [row.context, row.label, totals.get(key) > 1 ? `第 ${nth} 处` : ''].filter(Boolean).join(' · ');
       const item = document.createElement('li');
-      item.textContent = label;
-      return item;
-    }));
+      item.append(makeElement('strong', (row.required ? '必填 · ' : '') + name));
+      item.append(makeElement('span', reasons[row.reason] || '请在网页核对此项'));
+      const actions = makeElement('div', '', 'issue-actions');
+      if (row.locatable) for (const [op, title] of [['locate', '定位'], ['quick', '资料速查'], ['retry', '重试此项']]) {
+        if (op === 'retry' && !row.retryable) continue;
+        const button = makeButton(title, async () => {
+          if (taskRunning || !samePage(origin, await getActiveTab())) return;
+          button.disabled = true;
+          const notice = el('issueNotice');
+          try {
+            const reply = await sendTabMessage(origin.id, {action: 'panelIssueAction', operation: op, id: row.id,
+              requestId: result.requestId, url: origin.url, profileId: currentProfile?.id}, 11000);
+            if (!samePage(tab, origin)) return;
+            if (!reply?.success) throw new Error(reply?.error || '当前字段不可用。');
+            if (op === 'quick') sidebarView('quick');
+            notice.textContent = op === 'retry' ? '该项已重新填入并核对。' : '已定位到网页字段。';
+          } catch (error) { if (samePage(tab, origin)) notice.textContent = friendlyTabError(error); }
+          finally { button.disabled = false; }
+        });
+        button.dataset.operation = op;
+        actions.append(button);
+      }
+      item.append(actions);
+      return {item, required: row.required};
+    });
+    const retry = el('retryPending');
+    const retryable = rows.filter(row => row.locatable && row.retryable);
+    retry.hidden = retryable.length < 2;
+    retry.disabled = batchRetry;
+    retry.onclick = async () => {
+      if (batchRetry || taskRunning) return;
+      batchRetry = true; retry.disabled = true;
+      let repaired = 0;
+      try {
+        for (const row of retryable) {
+          if (!samePage(origin, tab) || !samePage(origin, await getActiveTab()) ||
+              currentProfile?.id !== result.profileId || !completionShown?.startsWith(result.requestId + '/')) break;
+          const response = await sendTabMessage(origin.id, {action:'panelIssueAction', operation:'retry', id:row.id,
+            requestId:result.requestId, url:origin.url, profileId:currentProfile.id}, 11000);
+          if (response?.cancelled) break;
+          if (response?.success) repaired++;
+        }
+        if (samePage(origin, tab)) el('issueNotice').textContent = `此次重试已核对 ${repaired} 项，其余请在清单中查看。`;
+      } catch (error) {
+        if (samePage(origin, tab)) el('issueNotice').textContent = friendlyTabError(error);
+      } finally { batchRetry = false; retry.disabled = false; }
+    };
+    entries.sort((a,b) => Number(!!b.required) - Number(!!a.required));
+    details.querySelector('ul').replaceChildren(...entries.map(e => e.item), ...notes.map(note => makeElement('li', note)));
   }
 
   function rememberResult(origin, usedProfileId) {
@@ -407,6 +558,8 @@ const Sidebar = (() => {
     const changed = taskRunning !== Boolean(message.running);
     taskRunning = Boolean(message.running);
     currentTaskId = message.taskId;
+    skipToken = message.skipToken || '';
+    el('sidebarSkip').disabled = !skipToken;
     el('sidebarTaskControls').hidden = !taskRunning;
     el('sidebarPause').textContent = message.paused ? '继续填入' : '暂停';
     el('sidebarPause').title = message.blocked ? '处理完网页弹窗后继续' : '';
@@ -548,10 +701,13 @@ const Sidebar = (() => {
   }
 
   async function controlTask(action) {
-    const origin = tab;
+    const origin = tab, taskId = currentTaskId, token = skipToken;
     try {
       if (!samePage(origin, await getActiveTab())) return;
-      const reply = await sendTabMessage(origin.id, { action, taskId: currentTaskId }, 3000);
+      const reply = await sendTabMessage(origin.id, { action, taskId, token }, 3000);
+      if (samePage(origin, tab) && action === 'skipFillField' && !reply?.success) {
+        showToast('当前字段已处理，或此步骤不能单独跳过。');
+      }
       if (samePage(origin, tab) && action === 'pauseFill' && !reply?.success && reply?.paused) {
         showTaskFeedback('warning', '请先处理或关闭网页弹窗，再继续填写。');
       }
@@ -626,6 +782,18 @@ const Sidebar = (() => {
       el('quickResults').querySelector('button')?.focus({ preventScroll: true });
     };
     el('sidebarPause').onclick = () => controlTask('pauseFill');
+    el('sidebarSkip').onclick = () => controlTask('skipFillField');
+    el('diagnosticPreview').onclick = () => {
+      if (!diagnostic) return;
+      el('diagnosticDialog').querySelector('pre').textContent = JSON.stringify(diagnostic, null, 2);
+      el('diagnosticDialog').showModal();
+    };
+    el('diagnosticSave').onclick = () => {
+      const blob = new Blob([el('diagnosticDialog').querySelector('pre').textContent], {type: 'application/json'});
+      const url = URL.createObjectURL(blob), link = document.createElement('a');
+      link.href = url; link.download = 'easyoffer-fill-diagnostic.json'; link.click();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+    };
     el('sidebarCancel').onclick = () => controlTask('cancelFill');
     el('sidebarUndo').onclick = async event => {
       const origin = tab, button = event.currentTarget;

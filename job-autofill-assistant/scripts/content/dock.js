@@ -405,19 +405,10 @@ function applyCopyItem(text, label, chip) {
 // 填入成功必闪绿+通知（复制失败时合并提示），复制失败不掩盖填入结果
 async function doApplyCopyItem(text, label, chip) {
   let copyPromise;
-  try {
-    copyPromise = navigator.clipboard.writeText(text);
-  } catch {
-    copyPromise = Promise.reject(new Error('clipboard unavailable'));
-  }
+  try { copyPromise = Promise.resolve(navigator.clipboard.writeText(text)).then(() => true, () => false); }
+  catch { copyPromise = Promise.resolve(false); }
   const fillRes = await fillTargetWithCopyValue(text);
-  let copyOk = false;
-  try {
-    await copyPromise;
-    copyOk = true;
-  } catch {
-    copyOk = false;
-  }
+  const copyOk = await copyPromise;
   if (fillRes.filled) {
     showNotification(copyOk ? `已填入：${label}` : `已填入：${label}（复制失败，可手动复制）`, 'success');
     if (chip && chip.classList) {
@@ -443,12 +434,14 @@ function handleCopyChipClick(chip) {
 }
 
 // capture 监听全局聚焦：动态补注时同一隔离世界也只注册一次
-if (!globalThis.__CAPYBARA_FILL_FOCUS_LISTENER_BOUND__) {
-  globalThis.__CAPYBARA_FILL_FOCUS_LISTENER_BOUND__ = true;
+var fillTargetDocuments = globalThis.__EASYOFFER_TARGET_DOCUMENTS__ ||= new WeakSet();
+function bindFillTargetEvents(doc) {
+  if (fillTargetDocuments.has(doc)) return;
+  fillTargetDocuments.add(doc);
   const track = event => {
     const connected = globalThis.__CAPYBARA_CONTENT_MAIN_STATE__?.sidePanelPorts?.size;
     if (connected && activeFillTask?.running) return;
-    let field = event.target;
+    let field = event.composedPath?.()[0] || event.target;
     if (field.closest?.('.constant-main-selector-container, .phoenix-selectList')) return;
     const shell = field.closest?.(QUICK_FIELD_SHELL);
     if (shell && !field.matches('input, textarea, select')) {
@@ -463,10 +456,11 @@ if (!globalThis.__CAPYBARA_FILL_FOCUS_LISTENER_BOUND__) {
       publishSidePanelTarget();
     }
   };
-  document.addEventListener('focusin', track, true);
-  document.addEventListener('pointerdown', event => { if (event.isTrusted && event.button === 0) track(event); }, true);
-  document.addEventListener('click', event => { if (event.isTrusted && event.detail === 0) track(event); }, true);
+  doc.addEventListener('focusin', track, true);
+  doc.addEventListener('pointerdown', event => { if (event.isTrusted && event.button === 0) track(event); }, true);
+  doc.addEventListener('click', event => { if (event.isTrusted && event.detail === 0) track(event); }, true);
 }
+bindFillTargetEvents(document);
 
 function renderCopyRows(container, items) {
   copyPayloads = items.map((i) => i.val);

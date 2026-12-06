@@ -207,6 +207,12 @@ function throwIfFillCancelled(signal) {
   throw error;
 }
 
+function skipActiveFillField() {
+  if (!activeFillTask?.skipCurrent) return false;
+  activeFillTask.skipCurrent();
+  return true;
+}
+
 function cancelActiveFillTask() {
   if (!activeFillTask?.running) return false;
   const task = activeFillTask;
@@ -248,6 +254,7 @@ async function fillForm(profile, options) {
   const signal = task.controller.signal;
   const incremental = mode === 'incremental';
   const fillStartedAt = Date.now();
+  let changes;
   let structureResult = null;
   let filledCount = 0;
   const results = [];
@@ -307,23 +314,22 @@ async function fillForm(profile, options) {
     if (!incremental) await ensureMokaEntries(profile, { ...opts, signal, task });
 
   // 2. 扫描所有可填充的网申输入框
-  const inputs = document.querySelectorAll(
-    'input[type="text"], input[type="email"], input[type="tel"], ' +
-    'input[type="number"], input[type="date"], input[type="month"], input[type="url"], input[type="search"], input[type="radio"], input:not([type]), ' +
-    'textarea, select, [role="combobox"], [contenteditable="true"]'
-  );
-  // 组件外壳和内部输入框只扫描一次，避免经历计数错位。
-  const fields = [...new Set([...inputs].map((el) => writableBox(el)))].filter((el) =>
-    el && (isElementTrulyVisible(el) || (el.type === 'radio' && isElementTrulyVisible(el.closest('label.tec-radio'))) ||
-      (isSelectWidget(el) && isElementTrulyVisible(el.closest('.ant-select, .el-select, .rc-select, .semi-select, .arco-select')))));
-
-  console.log(`[易offer] 扫描到 ${inputs.length} 个输入框`);
-  if (typeof appLog !== 'undefined') {
-    appLog.info('content', 'fill.scan', `扫描到 ${inputs.length} 个输入框`, {
-      url: location.href,
-      profile: profile && profile.name
-    });
-  }
+  changes = observeFillChanges();
+  const dependent = new Set(), inaccessible = new Set();
+  let lastSelectionAt = 0;
+  const fields = discoverFillFields(document, root => {
+    changes.watch(root);
+    for (const el of root.querySelectorAll('select:disabled,[role=combobox]:disabled,input[aria-haspopup=listbox]:disabled')) {
+      if (isElementTrulyVisible(el)) dependent.add(el);
+    }
+    for (const frame of root.querySelectorAll('iframe')) {
+      if (frame.getBoundingClientRect().height >= 100 && isElementTrulyVisible(frame) && !frame.contentDocument) inaccessible.add(frame);
+    }
+  });
+  const inventoried = new WeakSet(fields);
+  const originalRoots = new WeakMap();
+  const eligibleUnknown = input => input.required || input.getAttribute('aria-required') === 'true' ||
+    getClosestLabelText(input) || input.name || input.placeholder;
 
   // 预探测：页面上是否同时存在独立的项目职责/工作成果框
   const detectedFields = [];
@@ -334,8 +340,7 @@ async function fillForm(profile, options) {
     if (siteFields.has(input)) attemptedFields.add(input);
     const detection = detectField(input);
     if (detection) detectedFields.push({ input, detection });
-    else if (input.closest('[class*="form-item"],fieldset,[data-profile-section]') &&
-      !isIgnoredInput(input) && getClosestLabelText(input)) unmappedFields.push(input);
+    else if (eligibleUnknown(input)) unmappedFields.push(input);
   }
   const matchedTypes = detectedFields.map(({ detection }) => detection.fieldType);
   task.total = task.done + detectedFields.filter(({ input }) => !task.visited.has(input)).length;
@@ -401,18 +406,53 @@ async function fillForm(profile, options) {
     if (!dateParts.has(value)) dateParts.set(value, parseYearMonth(value));
     return dateParts.get(value);
   };
-  const queue = typeof repeatFillFields === 'function' ? repeatFillFields(profile, detectedFields, {
-    signal, task, explicitCards: isResumeEditor, addRows: !incremental || opts.completeRows,
-    manual: structureResult?.manual || [], onAdded: () => { if (structureResult) structureResult.added++; },
-    verifyAnchor: async anchor => {
-      const until = recheckFields.get(anchor);
-      if (until > Date.now()) await sleep(until - Date.now());
-      await waitForFillCheckpoint(task);
-      const row = results.find(result => result.element === anchor && result.status === 'filled');
-      return anchor.isConnected && fieldHasValue(anchor) && (!row || !until || verifyFieldWrite(anchor, row.value));
+  async function* liveQueue() {
+    for (let wave = 0; wave < 4; wave++) {
+      let fresh;
+      if (wave) {
+        const remaining = Math.max(0, ...recheckFields.values()) - Date.now();
+        await sleep(Math.max(wave === 1 ? 110 : 60, Math.min(420, remaining)));
+        if (lastSelectionAt && [...dependent].some(input => input.isConnected && input.disabled)) {
+          const budget = lastSelectionAt + 1300 - Date.now();
+          if (budget > 0) await waitFor(() => [...dependent].some(input => input.isConnected && !input.disabled),
+            {timeoutMs:budget, signal, task});
+        }
+        fresh = new Set(changes.take().filter(input => !inventoried.has(input) && !task.visited.has(input)));
+        if (!fresh.size) break;
+        for (const input of fresh) {
+          inventoried.add(input);
+          // Preserve the original write across a rerender only with a unique stable identity.
+          const previous = input.id && results.filter(row => row.status === 'filled' && row.element &&
+            !row.element.isConnected && row.element.id === input.id && originalRoots.get(row.element) === input.getRootNode() &&
+            row.label === (getClosestLabelText(input) || input.placeholder || input.name));
+          if (previous?.length === 1 && !input.closest('.form-item--phoenix') &&
+              input.getRootNode().querySelectorAll('#' + CSS.escape(input.id)).length === 1) {
+            previous[0].element = input;
+            recheckFields.set(input, Date.now() + 100);
+            fresh.delete(input);
+            continue;
+          }
+          const detection = detectField(input);
+          if (detection) detectedFields.push({input,detection});
+          else if (eligibleUnknown(input)) unmappedFields.push(input);
+        }
+        task.total += fresh.size;
+      }
+      const queue = typeof repeatFillFields === 'function' ? repeatFillFields(profile, detectedFields.filter(field => field.input.isConnected), {
+        signal, task, explicitCards: isResumeEditor, addRows: !wave && (!incremental || opts.completeRows),
+        manual: structureResult?.manual || [], onAdded: () => { if (structureResult) structureResult.added++; },
+        verifyAnchor: async anchor => {
+          const until = recheckFields.get(anchor);
+          if (until > Date.now()) await sleep(until - Date.now());
+          await waitForFillCheckpoint(task);
+          const row = results.find(result => result.element === anchor && result.status === 'filled');
+          return anchor.isConnected && fieldHasValue(anchor) && (!row || !until || verifyFieldWrite(anchor, row.value));
+        }
+      }) : detectedFields;
+      for await (const field of queue) if (!fresh || fresh.has(field.input)) yield field;
     }
-  }) : detectedFields;
-  for await (const { input, detection, binding } of queue) {
+  }
+  for await (const {input, detection, binding} of liveQueue()) {
     task.stage = 'fields';
     await waitForFillCheckpoint(task);
     throwIfFillCancelled(signal);
@@ -422,6 +462,7 @@ async function fillForm(profile, options) {
       if (phoenixItem) (task.beisenOriginalItems ||= new WeakMap()).set(input, phoenixItem);
       if (binding) attemptedFields.add(input);
       if (detection.confidence < FIELD_WRITE_MIN_CONFIDENCE) {
+        attemptedFields.add(input);
         if (!siteFields.has(input)) results.push(fillResultEntry(input, detection, 'needs_review', 'low_confidence'));
         continue;
       }
@@ -1071,7 +1112,13 @@ async function fillForm(profile, options) {
         }
         attemptedFields.add(input);
         const fieldController = new AbortController();
+        const started = Date.now();
+        let skipped = false;
         const abortField = () => fieldController.abort();
+        task.currentInput = input;
+        task.currentLabel = getClosestLabelText(input) || detection.fieldType;
+        task.skipCurrent = () => { skipped = true; abortField(); };
+        if (typeof publishSidePanelTask === 'function') publishSidePanelTask();
         signal.addEventListener('abort', abortField, { once: true });
         try {
           const outcome = await withTimeout(
@@ -1085,13 +1132,19 @@ async function fillForm(profile, options) {
             abortField,
             task
           );
-          if (outcome.timedOut) {
+          throwIfFillCancelled(signal);
+          if (skipped) {
+            results.push(fillResultEntry(input, detection, 'needs_review', 'user_skipped', valueToFill));
+          } else if (outcome.timedOut) {
             results.push(fillResultEntry(input, detection, 'failed', 'field_timeout', valueToFill));
           } else if (outcome.error) {
             throw outcome.error;
           } else if (outcome.value) {
             filledCount++;
             clearManualHint(input);
+            if (isSelectWidget(input)) lastSelectionAt = Date.now();
+            recheckFields.set(input, Math.max(recheckFields.get(input) || 0, Date.now() + 420));
+            originalRoots.set(input, input.getRootNode?.() || document);
             const confirmedValue = getClosestLabelText(input) === '竞赛名称' ? input.value : valueToFill;
             results.push(fillResultEntry(input, detection, 'filled', '', confirmedValue));
             if (!input.closest('.form-item--phoenix')) {
@@ -1104,6 +1157,10 @@ async function fillForm(profile, options) {
             results.push(fillResultEntry(input, detection, 'needs_review', reason, valueToFill));
           }
         } finally {
+          const row = results[results.length - 1];
+          if (row?.element === input) row.durationMs = Math.max(0,Date.now() - started);
+          task.skipCurrent = null;
+          task.currentInput = null;
           signal.removeEventListener('abort', abortField);
         }
       } else {
@@ -1120,24 +1177,30 @@ async function fillForm(profile, options) {
     }
   }
 
+  for (const input of changes.take()) {
+    if (!inventoried.has(input) && !task.visited.has(input) && !fieldHasValue(input))
+      results.push(fillResultEntry(input,null,'needs_review','page_changed_again'));
+  }
+  changes.stop();
   task.stage = 'supplement';
   await waitForFillCheckpoint(task);
   throwIfFillCancelled(signal);
+  const verifyLater = (field, until) => recheckFields.set(field, Math.max(until || 0, Date.now() + 420));
   try {
-    filledCount += await fillYearMonthWidgets(profile, { ...opts, signal, mode, task });
+    filledCount += await fillYearMonthWidgets(profile, { ...opts, signal, mode, task, results, deferVerification:verifyLater });
   } catch (error) {
     if (error?.name === 'AbortError') throw error;
     results.push(fillResultEntry(null, null, 'failed', `年月控件：${error?.message || error}`));
   }
   await waitForFillCheckpoint(task);
   try {
-    filledCount += await fillExtendedFields(profile, { ...opts, signal, mode, task, attemptedFields, results, offerLinkEntries });
+    filledCount += await fillExtendedFields(profile, { ...opts, signal, mode, task, attemptedFields, results, offerLinkEntries, deferVerification:verifyLater });
   } catch (error) {
     if (error?.name === 'AbortError') throw error;
     results.push(fillResultEntry(null, null, 'failed', `扩展字段：${error?.message || error}`));
   }
   for (const input of unmappedFields) {
-    if (!siteFields.has(input) && input.isConnected && !fieldHasValue(input)) {
+    if (!siteFields.has(input) && input.isConnected && !fieldHasValue(input) && !results.some(row => row.element === input)) {
       results.push(fillResultEntry(input, null, 'needs_review', 'unrecognized_field'));
     }
   }
@@ -1247,6 +1310,8 @@ async function fillForm(profile, options) {
   for (const note of [...(siteResult?.manualFields || []), ...(structureResult?.manual || []), ...attachmentNotes]) {
     if (!manualFields.includes(note)) manualFields.push(note);
   }
+  const embeddedCount = [...inaccessible].filter(frame => frame.isConnected && isElementTrulyVisible(frame) && !frame.contentDocument).length;
+  if (embeddedCount) manualFields.push('有 ' + embeddedCount + ' 个嵌入区域无法检查，请在网页核对');
   const reviewTotal = results.filter(item => item.status === 'needs_review' || item.status === 'failed').length;
   let message = `已自动填充 ${filledCount} 个字段`;
   if (manualFields.length) message += ` · 请手动选择：${manualFields.join('、')}`;
@@ -1270,6 +1335,7 @@ async function fillForm(profile, options) {
   if (typeof showYanyuTaskResult === 'function') showYanyuTaskResult(summary);
   return summary;
   } finally {
+    changes?.stop();
     if (ownsTask) finishActiveFillTask(task);
     if (!task.blockingDialog) dismissOpenDropdownPanels();
   }

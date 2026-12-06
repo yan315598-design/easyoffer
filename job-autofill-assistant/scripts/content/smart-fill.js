@@ -11,7 +11,9 @@ function isOpenQuestionField(el) {
   if (isBeisenForm() || isXhsForm()) return false; // 此类表单包含个人声明；仅使用资料的确定性分区映射。
   if (isSelectWidget(el) || isYearControl(el) || isMonthControl(el)) return false;
   if (el.closest('.ant-select, .el-select, .rc-select')) return false;
-  const type = matchFieldType(el);
+  const detected = detectField(el);
+  if (detected && ['unresolved_owner', 'ambiguous_alias', 'ambiguous_date'].includes(detected.via)) return false;
+  const type = detected?.confidence >= FIELD_WRITE_MIN_CONFIDENCE ? detected.fieldType : null;
   if (type && !LONG_FIELD_TYPES.has(type)) return false;
   const label = getClosestLabelText(el);
   if (SHORT_LABEL_RE.test(label) && !OPEN_LABEL_RE.test(label)) return false;
@@ -85,6 +87,7 @@ function snapshotAiQuestionFields() {
     if (fieldHasValue(el)) return null;
 
     return {
+      element: el,
       id: el.id || '',
       name,
       nameOrdinal,
@@ -103,24 +106,21 @@ function snapshotAiQuestionFields() {
 }
 
 function resolveAiQuestionField(ref) {
-  const isUsable = (el) => el && el.isConnected && isElementTrulyVisible(el) && isOpenQuestionField(el);
-
-  if (ref.id) {
-    const byId = document.getElementById(ref.id);
-    if (isUsable(byId)) return byId;
-  }
-
-  const fields = listAiQuestionFields(false);
-  if (ref.name) {
-    const named = fields.filter((el) => el.tagName === ref.tagName && el.getAttribute('name') === ref.name);
-    if (named[ref.nameOrdinal]) return named[ref.nameOrdinal];
-  }
-
-  const matching = fields.filter((el) => aiFieldSignature(el) === ref.signature);
-  if (matching[ref.ordinal]) return matching[ref.ordinal];
-
-  const positional = fields[ref.position];
-  return positional && positional.tagName === ref.tagName ? positional : null;
+  const isUsable = el => {
+    if (!el || !el.isConnected || !isElementTrulyVisible(el) || !isOpenQuestionField(el) ||
+        aiFieldSignature(el) !== ref.signature) return false;
+    if (ref.sourceIdentity) {
+      const {kind, primary, secondary} = ref.sourceIdentity;
+      const live = localExperienceIdentity(el, kind);
+      return normalizeIdentity(live.primary) === primary && normalizeIdentity(live.secondary) === secondary;
+    }
+    return true;
+  };
+  if (isUsable(ref.element)) return ref.element;
+  const fields = listAiQuestionFields(false).filter(isUsable);
+  if (ref.id) return fields.find(el => el.id === ref.id) || null;
+  const named = ref.name ? fields.filter(el => el.getAttribute('name') === ref.name) : fields;
+  return named.length === 1 ? named[0] : null;
 }
 
 function readFieldValue(el) {
@@ -161,14 +161,13 @@ function resolveStructuredResumeContext(profile, ref, liveField) {
     : (profile.workExperience || []).filter((item) => item && [item.company, item.position, item.description, item.achievements].some((value) => String(value || '').trim()));
   const identity = localExperienceIdentity(liveField, kind);
   const primary = normalizeIdentity(identity.primary);
-  const matched = primary
-    ? items.find((item) => {
-        const itemPrimary = normalizeIdentity(kind === 'project' ? item.name : item.company);
-        return itemPrimary && (itemPrimary.includes(primary) || primary.includes(itemPrimary));
-      })
-    : null;
-  const item = matched || items[ref.experienceIndex] || null;
-  if (!item) return { required: true, item: null, reason: `简历中没有第 ${ref.experienceIndex + 1} 段${kind === 'project' ? '项目' : '工作/实习'}经历` };
+  const secondary = normalizeIdentity(identity.secondary);
+  const matches = items.filter(item =>
+    (!primary || normalizeIdentity(kind === 'project' ? item.name : item.company) === primary) &&
+    (!secondary || normalizeIdentity(kind === 'project' ? item.role : item.position) === secondary));
+  const item = matches.length === 1 ? matches[0] : null;
+  if (!item) return { required:true, item:null, reason:'无法唯一确认这段经历，请先核对网页上的项目或单位与角色。' };
+  ref.sourceIdentity = {kind, primary, secondary};
 
   const parts = kind === 'project' ? smartExtractProjectParts(item) : smartExtractWorkParts(item);
   let sourceText = '';
@@ -201,7 +200,7 @@ async function writeAndVerifyAiAnswer(ref, answer) {
   for (let attempt = 0; attempt < 2; attempt++) {
     const liveField = resolveAiQuestionField(ref);
     if (!liveField) return { success: false, reason: '字段已被页面重建且无法重新定位' };
-    if (attempt === 0 && fieldHasValue(liveField)) {
+    if (fieldHasValue(liveField)) {
       return { success: false, reason: '字段在 AI 生成期间已被填写' };
     }
 
@@ -215,7 +214,7 @@ async function writeAndVerifyAiAnswer(ref, answer) {
     const currentField = resolveAiQuestionField(ref);
     const currentBox = writableBox(currentField) || currentField;
     const writtenValue = readFieldValue(currentBox);
-    if (writtenValue) return { success: true, field: currentBox, value: writtenValue };
+    if (ok && currentBox && writtenValue && verifyFieldWrite(currentBox, answer)) return { success: true, field: currentBox, value: writtenValue };
   }
 
   return { success: false, reason: '页面更新后字段值未保留' };
@@ -311,7 +310,8 @@ function smartFillMatchOptionText(optionTexts, value) {
   const normalized = optionTexts.map((text) => normalizeSmartFillText(text));
   let index = normalized.findIndex((text) => text === target);
   if (index < 0) {
-    index = normalized.findIndex((text) => text && (text.startsWith(target) || target.startsWith(text)));
+    const matches = normalized.flatMap((text, i) => text && (text.startsWith(target) || target.startsWith(text)) ? [i] : []);
+    if (matches.length === 1) index = matches[0];
   }
   return index >= 0 ? optionTexts[index] : null;
 }
@@ -366,6 +366,8 @@ function collectSmartFillFields() {
     // 多益表格需要按行对齐，已识别的 Tec 下拉也只使用确定来源。
     if (duoyiTableField(el) || (el.matches('.tec-select__input, .tec-cascade__input') && matchFieldType(el))) return;
     if (fieldHasValue(el)) return;
+    const detection = detectField(el);
+    if (detection && ['unresolved_owner', 'ambiguous_alias', 'ambiguous_date'].includes(detection.via)) return;
     if (isOpenQuestionField(el)) return;
 
     const widget = el.tagName !== 'SELECT' && isWidgetSelectTrigger(el);
@@ -596,7 +598,10 @@ var SMART_FILL_SECTION_SOURCES = {
 };
 
 function attachSmartFillSourceContext(ref, profile) {
-  const allowed = SMART_FILL_SECTION_SOURCES[ref.sectionKind] || [];
+  const detectedType = detectField(ref.el)?.fieldType;
+  const inferred = !ref.sectionKind && Object.values(REPEAT_KINDS).find(([section]) =>
+    Array.isArray(profile?.[section]) && profile[section].length > 1 && repeatFieldKey(section, detectedType));
+  const allowed = SMART_FILL_SECTION_SOURCES[ref.sectionKind] || (inferred ? [inferred[0]] : []);
   ref.allowedSources = allowed;
   let source = null;
   if (!allowed.length) {
@@ -611,8 +616,17 @@ function attachSmartFillSourceContext(ref, profile) {
       if (entry) source = { languageCertificates: [entry] };
     }
   } else if (profileListKeys.includes(allowed[0])) {
-    const entry = extendedEntry(ref.el, profile).entry;
-    if (entry) source = { [allowed[0]]: [entry] };
+    const section = allowed[0];
+    let entry;
+    if (profile[section]?.length > 1 && !isOfferLinkResumeForm() && !isMokaForm() && !isXhsForm() && !isBeisenForm()) {
+      const [kind, [,anchor,identity]] = Object.entries(REPEAT_KINDS).find(([,definition]) => definition[0] === section);
+      const module = repeatModules().find(item => item.section === section && item.root.contains(ref.el)) ||
+        { kind, section, anchor, identity, root:ref.el.closest('section,fieldset,form,[role="group"]') || ref.el.getRootNode(), label:'' };
+      const {rows} = repeatRows(module);
+      const row = rows.find(row => row.root.contains(ref.el));
+      if (row && repeatRowIdentity(module, row).length) entry = matchRepeatRows(module, rows, repeatProfileEntries(module, profile)).assignments.get(row);
+    } else entry = extendedEntry(ref.el, profile).entry;
+    if (entry) source = { [section]: [entry] };
   } else {
     source = { [allowed[0]]: profile?.[allowed[0]] };
   }
@@ -911,6 +925,7 @@ async function fillSmartFillCascadeGroup(ref, values, allRefs, logTag, options) 
       }
       break;
     }
+    opts.onWrite?.(levelLive, values[level]);
     levelLive.classList.add('job-autofill-ai-filled');
     doneLevels++;
   }
@@ -960,6 +975,7 @@ async function applySmartFillAiItems(items, batchRefs, allRefs, logTag, options)
                 ? await fillSelectWidget(live, check.value, opts)
                 : await fillField(live, check.value, opts);
               if (written) {
+                opts.onWrite?.(live, check.value);
                 live.classList.add('job-autofill-ai-filled');
                 count++;
                 labels.push(ref.label);
