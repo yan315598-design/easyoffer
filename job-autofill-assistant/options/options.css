@@ -4607,3 +4607,10 @@ body.editing-resume-entry :is(#sidebarSaveBtn, #saveBtn, #saveBtn2, #finishModul
 .entry-details > summary { width: fit-content; margin-top: 6px; cursor: pointer; color: var(--desk-accent); }
 .experience-preview:has(> .entry-details[open]) > .entry-excerpt { display: none; }
 .experience-order [data-delete-entry] { color: var(--text-secondary); }
+
+.resume-parse-review { max-width:min(680px,88vw); max-height:84vh; overflow:auto; padding:24px; color:var(--text-primary); background:var(--bg-card,#fff); border:1px solid var(--border-color,#c7d0df); border-radius:16px }
+.resume-parse-review::backdrop {background:#141d355c}
+.resume-review-list { overflow:auto; max-height:52vh; margin:16px 0 }
+.resume-review-list label { display:flex; align-items:baseline; gap:10px; padding:8px 0; overflow-wrap:anywhere }
+.resume-parse-review button { padding:8px 16px; margin-inline-end:8px; cursor:pointer }
+.apple-custom-select-option:focus-visible { outline:2px solid currentColor;outline-offset:-2px }

@@ -31,6 +31,7 @@
     tomorrow.setDate(tomorrow.getDate() + 1);
     const tasks = [];
     const pending = [];
+    const overdue = [];
     for (const row of records) {
       if (row.status === '已结束') continue;
       const at = Date.parse(row.nextEventAt);
@@ -43,11 +44,13 @@
         const day = date.toDateString() === now.toDateString() ? '今天' :
           date.toDateString() === tomorrow.toDateString() ? '明天' : dayFormat.format(date);
         tasks.push({ ...base, at, when: day, detail: timeFormat.format(date) + ' · ' + tracker.stageLabel(row) });
+      } else if (Number.isFinite(at)) {
+        overdue.push({ ...base, at, when: '待跟进', detail: dayFormat.format(new Date(at)) + ' 的安排已过，请更新进展或清除该安排' });
       } else if (!row.confirmed) {
         pending.push({ ...base, when: '待核实', detail: '核对岗位信息与当前阶段' });
       }
     }
-    return tasks.sort((a, b) => a.at - b.at).concat(pending).slice(0, 3);
+    return tasks.sort((a, b) => a.at - b.at).concat(overdue.sort((a,b) => b.at-a.at), pending).slice(0, 3);
   }
 
   function render(records) {
@@ -82,7 +85,7 @@
     }
     const midnight = new Date(now);
     midnight.setHours(24, 0, 0, 0);
-    const next = Math.min(midnight.getTime(), ...tasks.filter(t => t.at).map(t => t.at));
+    const next = Math.min(midnight.getTime(), ...tasks.filter(t => t.at > now.getTime()).map(t => t.at));
     nextRefresh = setTimeout(refresh, Math.max(1000, next - now + 1000));
   }
 

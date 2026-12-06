@@ -216,10 +216,27 @@ function clearActionFailure(tabId) {
 
 // 数据操作串行执行；导出/导入先等待编辑页保存，避免与队列互相等待。
 let dataMessageQueue = Promise.resolve();
+// Only pages where the user opened the assistant receive invalidations. Never send the storage snapshot.
+const profileWatchers = new Set();
+chrome.runtime.onConnect?.addListener(port=>{
+  if(port.name!=='easyoffer-profile-events' || !port.sender?.tab) return;
+  profileWatchers.add(port);
+  port.onDisconnect.addListener(()=>profileWatchers.delete(port));
+});
+function notifyProfileEditors(change) {
+  if(!change || !profileWatchers.size) return;
+  const next=change.newValue, old=change.oldValue, id=next?.activeProfileId;
+  const before=old?.profiles?.find(p=>p.id===id), after=next?.profiles?.find(p=>p.id===id);
+  const comparable=p=>{if(!p)return '';const {lastUsedAt,updatedAt,createdAt,...fields}=p;return JSON.stringify(fields,
+    (_k,v)=>v && typeof v==='object' && !Array.isArray(v) ? Object.fromEntries(Object.keys(v).sort().map(k=>[k,v[k]])):v);};
+  const message={activeProfileId:after?id:null,changed:comparable(before)!==comparable(after),theme:next?.settings?.uiTheme};
+  for (const port of profileWatchers) {try{port.postMessage(message);} catch {profileWatchers.delete(port);} }
+}
 let snapshotTimer;
 let snapshotRevision = 0;
 chrome.storage.onChanged.addListener((changes, area) => {
   if (area !== 'local' || (!changes.jobAutofillData && !changes.yanyuSubmissionsV1)) return;
+  notifyProfileEditors(changes.jobAutofillData);
   snapshotRevision++;
   clearTimeout(snapshotTimer);
   snapshotTimer = setTimeout(() => void queueDataMessage({ action: 'writeSnapshot', automatic: true }).catch(console.warn), 1800);
@@ -234,6 +251,7 @@ async function writeBackupSnapshot(automatic) {
     if (!handle || await handle.queryPermission({ mode: 'readwrite' }) !== 'granted') throw new Error('请重新选择备份目录并授权');
     const data = await storageManager.exportData();
     const filename = await backupDirectory.write(handle, data);
+    await backupDirectory.trim(handle, await backupDirectory.retention(handle));
     await chrome.storage.local.set({ easyofferBackupStatus: { filename, directory: handle.name, completedAt: new Date().toISOString(), dirty: revision !== snapshotRevision } });
     return { success: true, filename };
   } catch (error) {
@@ -281,6 +299,38 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
 });
 
 const pendingAiRequests = new Map();
+const aiRevision = {signature:null, id:null};
+const aiSignature = s => JSON.stringify([...aiConnectionParts(s || {}), !!s?.aiEnabled, s?.aiSmartFill !== false]);
+chrome.storage.onChanged.addListener((changes,area) => {
+  const change = changes.jobAutofillData;
+  if (area !== 'local' || !change) return;
+  if (change.oldValue?.activeProfileId !== change.newValue?.activeProfileId ||
+      aiSignature(change.oldValue?.settings) !== aiSignature(change.newValue?.settings)) {
+    aiRevision.signature = null;
+    for (const controller of pendingAiRequests.values()) controller.abort();
+  }
+});
+function currentAiRevision(settings) {
+  const signature = aiSignature(settings);
+  if (aiRevision.signature !== signature) Object.assign(aiRevision, {signature, id:crypto.randomUUID()});
+  return aiRevision.id;
+}
+async function checkAiIntent(request, optionsPage = false) {
+  await storageReady;
+  const data = await storageManager.loadAll(false);
+  const settings = data.settings || {};
+  const {purpose, profileId} = request;
+  const allowed = optionsPage ? ['model_list','connection_test','resume_parse','hr_greeting'] : ['field_match','open_question','region_match'];
+  if (!allowed.includes(purpose) || !settings.aiApiKey || !settings.aiEnabled && purpose !== 'model_list' ||
+      ['field_match','region_match'].includes(purpose) && settings.aiSmartFill === false) throw new Error('当前设置未授权此项 AI 操作');
+  if (AI_PROFILE_PURPOSES.has(purpose) && (!profileId || data.activeProfileId !== profileId || !data.profiles?.some(p => p.id === profileId)))
+    throw new Error('当前简历已更换或删除，请重新开始');
+  const hasExpectedSettings = optionsPage && Array.isArray(request.expectedSettings);
+  if ((hasExpectedSettings && JSON.stringify(aiConnectionParts(settings, purpose)) !== JSON.stringify(request.expectedSettings)) ||
+      (!hasExpectedSettings || request.aiRevision) && request.aiRevision !== currentAiRevision(settings))
+    throw new Error('模型或凭证已更换，请重新开始');
+  return settings;
+}
 function aiRequestKey(sender,id) {
   return typeof id === 'string' && id.length > 0 && id.length <= 96
     ? JSON.stringify([sender?.tab?.id ?? null,sender?.frameId ?? null,sender?.documentId ?? null,id]) : null;
@@ -299,7 +349,7 @@ function dispatchMessage(request, sender, sendResponse) {
       return true;
 
     case 'getActiveProfile':
-      handleGetActiveProfile(sendResponse, !!sender.tab);
+      handleGetActiveProfile(sendResponse, request.forFilling === true || !!sender.tab);
       return true; // 异步响应
 
     case 'getAllProfiles':
@@ -317,7 +367,7 @@ function dispatchMessage(request, sender, sendResponse) {
       return true;
 
     case 'updateProfile':
-      handleUpdateProfile(request.profileId, request.updates, sendResponse);
+      handleUpdateProfile(request.profileId, request.updates, sendResponse, request.changes);
       return true;
 
     case 'deleteProfile':
@@ -328,8 +378,15 @@ function dispatchMessage(request, sender, sendResponse) {
       handleSetActiveProfile(request.profileId, sendResponse);
       return true;
 
+    case 'getUiTheme':
+      storageManager.getSettings().then(s=>sendResponse({success:true,theme:s.uiTheme})).catch(()=>sendResponse({success:false}));
+      return true;
+    case 'getProfileNames':
+      storageManager.loadAll(false).then(d=>sendResponse({success:true,activeProfileId:d.activeProfileId,
+        profiles:d.profiles.map(p=>({id:p.id,name:p.name}))})).catch(()=>sendResponse({success:false}));
+      return true;
     case 'getSettings':
-      handleGetSettings(sendResponse);
+      handleGetSettings(sendResponse, !!sender.tab && !String(sender.url||'').startsWith(chrome.runtime.getURL('')));
       return true;
 
     case 'updateSettings':
@@ -361,11 +418,11 @@ function dispatchMessage(request, sender, sendResponse) {
       return true;
 
     case 'exportData':
-      handleExportData(sendResponse, request.options);
+      handleExportData(sendResponse, request.options, request.transfer === true);
       return true;
 
     case 'previewBackup':
-      storageManager.previewBackup(request.data).then(preview => sendResponse({ success: true, preview }),
+      readBackupMessage(request).then(data => storageManager.previewBackup(data)).then(preview => sendResponse({ success: true, preview }),
         error => sendResponse({ success: false, error: error.message }));
       return true;
 
@@ -374,11 +431,23 @@ function dispatchMessage(request, sender, sendResponse) {
       return true;
 
     case 'importData':
-      handleImportData(request.data, sendResponse, request.options);
+      handleImportData(request, sendResponse, request.options);
       return true;
 
     case 'parseResume':
-      handleParseResume(request.fileData, request.fileName, sendResponse);
+      if (!String(sender?.url || '').startsWith(chrome.runtime.getURL('options/')) ||
+          request.purpose !== 'resume_parse' || !/^data:[^,]+,/i.test(request.fileData || '')) {
+        sendResponse({success:false,error:'请从当前简历编辑页发起解析'}); return true;
+      }
+      handleParseResume(request, sendResponse, aiRequestKey(sender,request.requestId));
+      return true;
+
+    case 'validateAiIntent':
+      if (!String(sender?.url || '').startsWith(chrome.runtime.getURL('options/'))) {
+        sendResponse({success:false,error:'请求来源不正确'}); return true;
+      }
+      checkAiIntent(request,true).then(settings => sendResponse({success:true, aiRevision:currentAiRevision(settings)}),
+        e => sendResponse({success:false,error:e.message}));
       return true;
 
     case 'openOptions': {
@@ -399,7 +468,7 @@ function dispatchMessage(request, sender, sendResponse) {
       sendResponse({success:true});
       return true;
     case 'aiGenerate':
-      handleAiGenerate(request.prompt, request.systemPrompt, sendResponse, request.maxTokens, aiRequestKey(sender,request.requestId));
+      handleAiGenerate(request, sendResponse, aiRequestKey(sender,request.requestId));
       return true;
 
     default:
@@ -411,21 +480,15 @@ function dispatchMessage(request, sender, sendResponse) {
 // 消息处理函数
 // ============================================================================
 
-async function handleAiGenerate(prompt, systemPrompt, sendResponse, maxTokens, requestKey) {
-  if (requestKey && pendingAiRequests.has(requestKey)) { sendResponse({success:false,error:'重复的 AI 请求'}); return; }
+async function handleAiGenerate(request, sendResponse, requestKey) {
+  const {prompt, systemPrompt, maxTokens} = request;
+  if (!requestKey || pendingAiRequests.has(requestKey)) { sendResponse({success:false,error:'AI 请求标识无效或重复'}); return; }
   const controller = new AbortController();
   if (requestKey) pendingAiRequests.set(requestKey,controller);
   const timer = setTimeout(()=>controller.abort(),90000);
   try {
-    const settings = await storageManager.getSettings();
-    if (!settings.aiEnabled || !settings.aiApiKey) {
-      sendResponse({
-        success: false,
-        error: 'AI_NOT_CONFIGURED',
-        message: '请先在插件设置中启用 AI 并配置 API Key'
-      });
-      return;
-    }
+    const validate = async () => { await checkAiIntent(request); controller.signal.throwIfAborted(); };
+    const settings = bindAiIntent(await checkAiIntent(request), request.purpose, request.profileId, validate);
     const messages = [];
     if (systemPrompt) {
       messages.push({ role: 'system', content: systemPrompt });
@@ -439,6 +502,7 @@ async function handleAiGenerate(prompt, systemPrompt, sendResponse, maxTokens, r
       signal: controller.signal,
       enableThinking: false
     });
+    await validate();
     sendResponse({ success: true, text: reply });
   } catch (error) {
     sendResponse({
@@ -462,11 +526,10 @@ async function handleGetActiveProfile(sendResponse, forFilling = false) {
 
 async function handleGetAllProfiles(sendResponse) {
   try {
-    const profiles = await storageManager.getAllProfiles();
-    const data = await storageManager.loadAll();
+    const data = await storageManager.loadAll(false);
     sendResponse({
       success: true,
-      profiles,
+      profiles: data.profiles,
       activeProfileId: data.activeProfileId
     });
   } catch (e) {
@@ -483,10 +546,11 @@ async function handleAddProfile(name, sourceProfileId, sendResponse) {
   }
 }
 
-async function handleUpdateProfile(profileId, updates, sendResponse) {
+async function handleUpdateProfile(profileId, updates, sendResponse, changes) {
   try {
-    await storageManager.updateProfile(profileId, updates);
-    sendResponse({ success: true });
+    const result = await storageManager.updateProfile(profileId, updates, changes);
+    if (!result) throw new Error('该简历已被删除，修改未保存。请先复制需要保留的内容。');
+    sendResponse({ success: true, ...(result.values ? { values:result.values } : {}) });
   } catch (e) {
     sendResponse({ success: false, error: e.message });
   }
@@ -503,17 +567,18 @@ async function handleDeleteProfile(profileId, sendResponse) {
 
 async function handleSetActiveProfile(profileId, sendResponse) {
   try {
-    await storageManager.setActiveProfile(profileId);
+    if (!await storageManager.setActiveProfile(profileId)) throw new Error('该简历已被删除，请选择其他简历。');
     sendResponse({ success: true });
   } catch (e) {
     sendResponse({ success: false, error: e.message });
   }
 }
 
-async function handleGetSettings(sendResponse) {
+async function handleGetSettings(sendResponse, flagsOnly=false) {
   try {
     const settings = await storageManager.getSettings();
-    sendResponse({ success: true, settings });
+    sendResponse({ success:true, settings:flagsOnly ? {aiEnabled:!!settings.aiEnabled,aiSmartFill:settings.aiSmartFill,
+      aiConfigured:!!settings.aiApiKey,aiRevision:currentAiRevision(settings),uiTheme:settings.uiTheme} : settings });
   } catch (e) {
     sendResponse({ success: false, error: e.message });
   }
@@ -582,18 +647,31 @@ async function handleDeleteProject(profileId, projectId, sendResponse) {
   }
 }
 
-async function handleExportData(sendResponse, options) {
+function readBackupMessage(request) {
+  return request.transferToken ? backupDirectory.openTransfer(request.transferToken).then(async file => {
+    const decoder = new TextDecoder('utf-8', { fatal: true });
+    const chunks = [];
+    for (let offset=0; offset<file.size; offset+=1048576) {
+      chunks.push(decoder.decode(await file.slice(offset,offset+1048576).arrayBuffer(), { stream:true }));
+    }
+    chunks.push(decoder.decode());
+    return chunks.join('');
+  }) : Promise.resolve(request.data);
+}
+
+async function handleExportData(sendResponse, options, transfer) {
   try {
     const data = await storageManager.exportData(options);
-    sendResponse({ success: true, data });
+    if (transfer) sendResponse({ success: true, transferToken: await backupDirectory.stage(new Blob([data], { type: 'application/json' })) });
+    else sendResponse({ success: true, data });
   } catch (e) {
     sendResponse({ success: false, error: e.message });
   }
 }
 
-async function handleImportData(data, sendResponse, options) {
+async function handleImportData(request, sendResponse, options) {
   try {
-    const result = await storageManager.importData(data, options);
+    const result = await storageManager.importData(await readBackupMessage(request), options);
     sendResponse({ success: true, ...result });
   } catch (e) {
     sendResponse({ success: false, error: e.message });
@@ -601,12 +679,19 @@ async function handleImportData(data, sendResponse, options) {
 }
 
 // AI简历解析
-async function handleParseResume(fileData, fileName, sendResponse) {
+async function handleParseResume(request, sendResponse, requestKey) {
+  const {fileData,fileName} = request;
+  if (!requestKey || pendingAiRequests.has(requestKey)) { sendResponse({success:false,error:'AI 请求标识无效或重复'}); return; }
+  const parser = new ResumeParser(), controller = new AbortController();
+  pendingAiRequests.set(requestKey, controller);
+  controller.signal.addEventListener('abort', () => parser.cancelActiveParse(), {once:true});
+  const timer = setTimeout(() => controller.abort(), 90000);
   try {
     console.log('[简历解析] 开始解析:', fileName);
 
     // 获取AI设置
-    const settings = await storageManager.getSettings();
+    const validate = async () => { const settings = await checkAiIntent(request, true); controller.signal.throwIfAborted(); return settings; };
+    const settings = bindAiIntent(await validate(), 'resume_parse', request.profileId, validate);
 
     if (!settings.aiEnabled || !settings.aiApiKey) {
       sendResponse({
@@ -618,13 +703,15 @@ async function handleParseResume(fileData, fileName, sendResponse) {
     }
 
     // 将base64转换为Blob
-    const response = await fetch(fileData);
+    const response = await fetch(fileData, {signal: controller.signal});
     const blob = await response.blob();
     const file = new File([blob], fileName, { type: blob.type });
 
     // 优先让模型读取原始文件；接口不支持时由解析器自动提取文字重试
     try {
-      const result = await resumeParser.parseFileWithAI(file, settings);
+      await validate();
+      const result = await parser.parseFileWithAI(file, settings);
+      await validate();
       console.log('[简历解析] AI解析成功，输入模式:', result.inputMode);
 
       sendResponse({
@@ -648,6 +735,9 @@ async function handleParseResume(fileData, fileName, sendResponse) {
       error: 'UNKNOWN_ERROR',
       message: e.message || '解析失败'
     });
+  } finally {
+    clearTimeout(timer);
+    pendingAiRequests.delete(requestKey);
   }
 }
 

@@ -63,6 +63,21 @@ const AI_PROVIDERS = {
   }
 };
 
+// Request-local guard. File rendering and text extraction can finish after a
+// profile switch. Check again at the network boundary, including each retry.
+const AI_BINDING = Symbol('ai-request');
+const AI_PROFILE_PURPOSES = new Set(['field_match','open_question','region_match','hr_greeting','resume_parse']);
+const AI_CONFIG_PURPOSES = new Set(['model_list','connection_test']);
+function aiConnectionParts(settings, purpose) {
+  return [settings.aiProvider || 'deepseek', (settings.aiApiUrl || '').trim(), settings.aiApiKey || '',
+    purpose === 'model_list' ? '' : (settings.aiModel || '').trim()];
+}
+function bindAiIntent(settings, purpose, profileId, assertCurrent) {
+  if (!(AI_PROFILE_PURPOSES.has(purpose) ? !!profileId : AI_CONFIG_PURPOSES.has(purpose)) || typeof assertCurrent !== 'function')
+    throw new Error('无法确认 AI 用途或当前简历');
+  return {...settings, [AI_BINDING]: {purpose, assertCurrent}};
+}
+
 function emitLog(level, event, message, detail) {
   try {
     if (typeof appLog !== 'undefined' && appLog.append) {
@@ -226,8 +241,8 @@ class ResumeParser {
       const url = new URL(customUrl);
       if (providerId === 'gemini' || AI_PROVIDERS[providerId]?.gemini) {
         let p = url.pathname.replace(/\/+$/, '');
-        if (p.includes('/models')) {
-          // already points to models
+        if (/(?:^|\/)models(?:\/|$)/.test(p)) {
+          url.pathname = p.replace(/(\/models)(?:\/.*)?$/, '$1');
         } else if (p.includes('/v1beta') || p.includes('/v1')) {
           url.pathname = `${p}/models`;
         } else {
@@ -257,8 +272,9 @@ class ResumeParser {
 
     try {
       if (provider.gemini) {
-        const url = `${provider.modelsUrl}?key=${encodeURIComponent(settings.aiApiKey)}`;
-        const res = await fetch(url);
+        const url = new URL(provider.modelsUrl);
+        url.searchParams.set('key', settings.aiApiKey);
+        const res = await this.fetchForIntent(settings, url.toString(), {});
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
         const data = await res.json();
         const names = (data.models || [])
@@ -268,7 +284,7 @@ class ResumeParser {
         return names;
       }
 
-      const res = await fetch(provider.modelsUrl, {
+      const res = await this.fetchForIntent(settings, provider.modelsUrl, {
         headers: { Authorization: `Bearer ${settings.aiApiKey}` }
       });
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
@@ -343,7 +359,30 @@ class ResumeParser {
     return `${label} API 错误 (${status}): ${detail}`;
   }
 
-  async fetchJsonRetry(url, init, label, signal = this.activeController?.signal) {
+  async fetchForIntent(settings, url, init) {
+    const binding = settings?.[AI_BINDING];
+    if (!binding && typeof chrome !== 'undefined' && chrome.runtime?.id) throw new Error('缺少 AI 请求上下文，请重新开始');
+    if (binding) {
+      if (!Object.hasOwn(AI_PROVIDERS, settings.aiProvider || 'deepseek')) throw new Error('无法确认模型提供商，请检查设置');
+      const provider = this.getProvider(settings);
+      const endpoint = new URL(binding.purpose === 'model_list' ? provider.modelsUrl :
+        provider.gemini ? this.buildGeminiUrl(provider, settings, provider.model) : provider.url);
+      const actual = new URL(url);
+      if ((binding.purpose === 'model_list' ? 'GET' : 'POST') !== (init.method || 'GET').toUpperCase() ||
+          actual.origin !== endpoint.origin || actual.pathname !== endpoint.pathname || actual.origin !== new URL(provider.url).origin ||
+          actual.username || actual.password || (actual.protocol !== 'https:' &&
+            !(actual.protocol === 'http:' && ['localhost','127.0.0.1','[::1]'].includes(actual.hostname))) ||
+          actual.searchParams.has('key') && actual.searchParams.get('key') !== settings.aiApiKey)
+        throw new Error('模型地址与当前凭证不匹配，请检查连接设置');
+      await binding.assertCurrent();
+    }
+    init.signal?.throwIfAborted();
+    const response = await fetch(url, {...init, redirect:'error', credentials:'omit'});
+    if (binding) await binding.assertCurrent();
+    return response;
+  }
+
+  async fetchJsonRetry(url, init, label, signal = this.activeController?.signal, settings) {
     const maxAttempts = 3;
     let lastError = null;
     for (let attempt = 1; attempt <= maxAttempts; attempt++) {
@@ -352,7 +391,7 @@ class ResumeParser {
       emitLog('info', 'model.request', `${label} 请求开始（第 ${attempt}/${maxAttempts} 次）`, { url: safeUrl });
       try {
         if (signal) init.signal = signal;
-        const response = await fetch(url, init);
+        const response = await this.fetchForIntent(settings, url, init);
         const text = await response.text();
         const ms = Date.now() - started;
         if (response.ok) {
@@ -412,7 +451,7 @@ class ResumeParser {
         Authorization: `Bearer ${settings.aiApiKey}`
       },
       body: JSON.stringify(body)
-    }, provider.label, options.signal);
+    }, provider.label, options.signal, settings);
 
     if (!data.choices || !data.choices[0] || !data.choices[0].message) {
       throw new Error(`${provider.label} 返回数据格式异常`);
@@ -492,7 +531,7 @@ class ResumeParser {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(body)
-    }, 'Gemini', options.signal);
+    }, 'Gemini', options.signal, settings);
     return this.extractGeminiText(data);
   }
 
@@ -586,7 +625,7 @@ class ResumeParser {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(body)
-      }, 'Gemini');
+      }, 'Gemini', this.activeController?.signal, settings);
       return this.parseAIResponse(this.extractGeminiText(data));
     }
 
@@ -1125,8 +1164,15 @@ ${resumeText}
       throw new Error('请先在上方启用 AI 并填写 API Key');
     }
 
-    const profileText = typeof profileData === 'string' ? profileData
-      : JSON.stringify(profileWithoutFiles(profileData), null, 2);
+    // A greeting uses an allowlist independent of the full-document parsing flow.
+    const p = typeof profileData === 'object' && profileData || {};
+    const pick = (row, keys) => Object.fromEntries(keys.filter(k => typeof row?.[k] === 'string' && row[k].trim())
+      .map(k => [k, row[k].trim().slice(0,140)]));
+    const rows = (list, keys) => (Array.isArray(list) ? list : []).slice(0,12).map(row=>pick(row,keys));
+    const profileText = JSON.stringify({ basicInfo:pick(p.basicInfo,['fullName']),
+      target:pick(p.jobIntention,['expectedPosition','expectedIndustry']), education:rows(p.education,['school','degree','major']),
+      work:rows(p.workExperience,['company','position','department']), projects:rows(p.projects,['name','role','techStack']),
+      awards:rows(p.awards,['name','level']), skills:(Array.isArray(p.skills)?p.skills:[]).slice(0,20).map(x=>typeof x==='string'?x.slice(0,70):pick(x,['name'])) });
     const summaryPrompt = `你是一个资深校招求职顾问。请根据以下求职者资料，生成一段用于在 BOSS直聘、智联招聘、猎聘、牛客 等平台直接发送给 HR 的求职打招呼自荐信。
 
 【打招呼语必须包含的要素】：

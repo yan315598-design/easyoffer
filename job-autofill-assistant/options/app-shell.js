@@ -124,6 +124,8 @@
     search.addEventListener('input', filterHelp);
     filterHelp();
     const settings=document.getElementById('page-settings'); settings.append(node('h1','','设置'),node('p','shell-lead','模型服务、外观与本地数据。'));
+    const build = chrome.runtime.getManifest?.();
+    if (build) settings.append(node('p','shell-lead','扩展版本 '+(build.version_name || build.version)));
     settings.append(document.getElementById('section-ai'));
     const key = document.getElementById('aiApiKey');
     const toggle = node('button', 'shell-button key-toggle', '显示密钥');
@@ -164,6 +166,13 @@
       localStatus.textContent = handle ? `${handle.name} · ${last}${!granted ? '请重新授权备份目录。' : status?.error ? `有改动待备份。${status.error}` : status?.dirty ? '有改动待备份。' : ''}` : '选择独立目录后，保存修改时自动写入快照。';
       saveSnapshot.disabled = !handle;
       forget.disabled = !handle;
+      retention.disabled = !handle;
+      if (handle && granted) {
+        const files = await backupDirectory.list(handle);
+        const sizes = await Promise.all(files.map(async f => (await f.getFile()).size));
+        const keep = await backupDirectory.retention(handle);
+        localStatus.textContent += ` 共 ${files.length} 份，占用 ${(sizes.reduce((n, size) => n + size, 0) / 1048576).toFixed(1)} MB。${keep ? `保留最近 ${keep} 份。` : '保留全部快照。'}`;
+      }
     };
     const refreshBackup = () => renderBackupStatus().catch(() => { localStatus.textContent = '无法读取备份目录，可以使用 JSON 下载。'; });
     const localButton = (label, action) => {
@@ -194,9 +203,7 @@
     });
     const restore = localButton('从目录恢复', async () => {
       const handle = await showDirectoryPicker({ id:'easyoffer-backup', mode:'read' });
-      const files = [];
-      for await (const file of handle.values()) if (file.kind === 'file' && backupDirectory.isSnapshot(file.name)) files.push(file);
-      files.sort((a,b) => b.name.localeCompare(a.name));
+      const files = await backupDirectory.list(handle);
       if (!files.length) throw new Error('此目录没有易offer快照');
       const selected = await backupChoiceDialog('选择本地快照', '选择一份快照继续预览。', files.map((file,index) => ({ key: file.name, label: file.name, checked: index === 0 })), '预览');
       if (!selected) return;
@@ -204,11 +211,22 @@
       if (matches.length !== 1) throw new Error('请选择一份快照');
       await importBackup(await matches[0].getFile());
     });
+    const retention = localButton('设置快照保留数量', async () => {
+      const handle = currentHandle;
+      if (!handle || await handle.requestPermission({mode:'readwrite'}) !== 'granted') throw new Error('请重新授权备份目录');
+      const old = await backupDirectory.retention(handle);
+      const choices = [0,5,10,20].map(n => ({ key:String(n), label:n ? `保留最近 ${n} 份` : '保留全部', checked:n === old }));
+      const choice = await backupChoiceDialog('设置快照保留数量', '下次成功写入并核对新快照后，会删除此目录中超出数量的旧易offer快照。其他文件保持不变。', choices, '保存规则', true);
+      if (!choice) return;
+      const values = choices.filter(item => choice[item.key]);
+      if (values.length !== 1) throw new Error('请选择一项保留规则');
+      await backupDirectory.setRetention(handle, Number(values[0].key));
+    });
     const forget = localButton('停止自动备份', async () => { await backupDirectory.clear(); });
     pick.disabled = restore.disabled = typeof showDirectoryPicker !== 'function';
     local.append(node('h3','','本地备份目录'), localStatus, localActions); backup.append(local);
     chrome.storage.onChanged?.addListener((changes, area) => {
-      if (area === 'local' && (changes.easyofferBackupStatus || changes.jobAutofillData || changes.yanyuSubmissionsV1)) void refreshBackup();
+      if (area === 'local' && changes.easyofferBackupStatus) void refreshBackup();
     });
     void refreshBackup();
     const save = node('button', 'shell-button', '保存设置');

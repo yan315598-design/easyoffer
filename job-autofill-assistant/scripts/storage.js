@@ -222,7 +222,23 @@ class StorageManager {
   // 初始化存储（首次使用）
   async initialize() {
     try {
-      const data = await this.loadAll();
+      // Promote the legacy nested list before normal writes drop it. The tracker uses
+      // the same lock, so its newer canonical copy always wins, including an empty list.
+      const migrate = async () => {
+        const raw = await chrome.storage.local.get([this.storageKey, 'yanyuSubmissionsV1']);
+        if (Array.isArray(raw[this.storageKey]?.submissions)) {
+          await this.saveAll(raw[this.storageKey], Array.isArray(raw.yanyuSubmissionsV1) ? raw.yanyuSubmissionsV1 : raw[this.storageKey].submissions);
+        }
+      };
+      try {
+        if (globalThis.navigator?.locks) await navigator.locks.request('yanyu-submissions', migrate);
+        else await migrate();
+      } catch (error) {
+        // Both keys are changed by one storage.set. Leave the legacy copy readable
+        // for backup and allow the next initialize/save to retry the migration.
+        console.warn('[存储] 投递记录迁移未完成，保留旧数据:', error.message);
+      }
+      const data = await this.loadAll(false);
       if (!data || !data.profiles || data.profiles.length === 0) {
         const defaultData = {
           version: '1.0.0', // 数据版本
@@ -256,10 +272,10 @@ class StorageManager {
   }
 
   // 加载所有数据 - 增强错误处理
-  async loadAll() {
+  async loadAll(includeSubmissions = true) {
     return new Promise((resolve, reject) => {
       try {
-        chrome.storage.local.get([this.storageKey, "yanyuSubmissionsV1"], (result) => {
+        chrome.storage.local.get(includeSubmissions ? [this.storageKey, 'yanyuSubmissionsV1'] : this.storageKey, (result) => {
           if (chrome.runtime.lastError) {
             console.error('[存储] 加载失败:', chrome.runtime.lastError);
             reject(chrome.runtime.lastError);
@@ -272,7 +288,6 @@ class StorageManager {
           // 数据校验
           if (data && this.validateData(data)) {
             const normalized = this.fixData(data);
-            console.log('[存储] 数据加载成功，大小:', JSON.stringify(normalized).length, '字节');
             resolve(normalized);
           } else if (data) {
             console.warn('[存储] 数据格式异常，尝试修复');
@@ -291,12 +306,21 @@ class StorageManager {
 
   // 保存所有数据 - 增强错误处理和容量检测
   async saveAll(data, submissionRows) {
+    if (Array.isArray(data.submissions) && !Array.isArray(submissionRows)) {
+      const saveLegacy = async () => {
+        const existing = await chrome.storage.local.get('yanyuSubmissionsV1');
+        const { submissions, ...profilesOnly } = data;
+        return this.saveAll(profilesOnly, Array.isArray(existing.yanyuSubmissionsV1) ? undefined : submissions);
+      };
+      return globalThis.navigator?.locks ? navigator.locks.request('yanyu-submissions', saveLegacy) : saveLegacy();
+    }
     return new Promise((resolve, reject) => {
       try {
         // 添加更新时间戳
         data.updatedAt = new Date().toISOString();
 
-        chrome.storage.local.set({ [this.storageKey]: data, ...(Array.isArray(submissionRows) ? { yanyuSubmissionsV1: submissionRows } : {}) }, () => {
+        const { submissions: _legacy, ...profilesOnly } = data;
+        chrome.storage.local.set({ [this.storageKey]: profilesOnly, ...(Array.isArray(submissionRows) ? { yanyuSubmissionsV1: submissionRows } : {}) }, () => {
           if (chrome.runtime.lastError) {
             console.error('[存储] 保存失败:', chrome.runtime.lastError);
             reject(chrome.runtime.lastError);
@@ -399,7 +423,7 @@ class StorageManager {
   // 获取当前激活的资料
   async getActiveProfile() {
     try {
-      const data = await this.loadAll();
+      const data = await this.loadAll(false);
       if (!data || !data.activeProfileId) return null;
       const profile = data.profiles.find(p => p.id === data.activeProfileId);
       if (!profile) {
@@ -416,7 +440,7 @@ class StorageManager {
   // 获取所有资料列表
   async getAllProfiles() {
     try {
-      const data = await this.loadAll();
+      const data = await this.loadAll(false);
       return data?.profiles || [];
     } catch (error) {
       console.error('[存储] 获取资料列表失败:', error);
@@ -428,7 +452,7 @@ class StorageManager {
   async addProfile(name = '新资料', sourceProfileId) {
     const copiedAttachments = [];
     try {
-      const data = await this.loadAll();
+      const data = await this.loadAll(false);
       const identity = this.getEmptyProfile();
       const source = sourceProfileId ? data.profiles.find(profile => profile.id === sourceProfileId) : null;
       if (sourceProfileId && !source) throw new Error('要复制的简历已不存在');
@@ -473,7 +497,7 @@ class StorageManager {
 
   async editResumeEntry({ profileId, section, operation, entryId, fields, previous, direction, neighborId }) {
     if (!['education', 'workExperience', 'projects'].includes(section) || !entryId) throw new Error('经历不存在');
-    const data = await this.loadAll();
+    const data = await this.loadAll(false);
     const profile = data?.profiles.find(item => item.id === profileId);
     if (!profile) throw new Error('简历已移除');
     const entries = profile[section];
@@ -509,16 +533,40 @@ class StorageManager {
   }
 
   // 更新资料
-  async updateProfile(profileId, updates) {
+  async updateProfile(profileId, updates, changes) {
     try {
-      const data = await this.loadAll();
+      const data = await this.loadAll(false);
       const index = data.profiles.findIndex(p => p.id === profileId);
       if (index !== -1) {
+        if (changes !== undefined) {
+          if (!Array.isArray(changes)) throw new Error('简历修改格式不正确');
+          if (!changes.length) return true;
+          const profile = data.profiles[index];
+          updates = {};
+          for (const { path, value, before } of changes) {
+            if (!Array.isArray(path) || !path.length || path.length > 5 ||
+                path.some(key => typeof key !== 'string' || !key || ['__proto__','prototype','constructor'].includes(key)) ||
+                ['id','createdAt','updatedAt','attachments','resumeFile','resumeFileName'].includes(path[0])) throw new Error('简历修改字段不正确');
+            const old = path.reduce((obj, key) => obj?.[key], profile);
+            if (JSON.stringify(old ?? null) !== JSON.stringify(before) && JSON.stringify(old) !== JSON.stringify(value)) {
+              throw new Error('同一字段已在其他页面修改。当前输入仍在，请先复制要保留的内容，再重新打开简历。');
+            }
+            let parent = updates;
+            let original = profile;
+            for (const key of path.slice(0, -1)) {
+              // Preserve unedited siblings, even for nested settings such as moduleConfig.enabled.
+              if (!Object.hasOwn(parent, key) || parent[key] === original?.[key]) parent[key] = { ...original?.[key] };
+              parent = parent[key];
+              original = original?.[key];
+            }
+            parent[path.at(-1)] = value;
+          }
+        }
         updates.updatedAt = new Date().toISOString();
         data.profiles[index] = this.normalizeProfile(mergeProfile(data.profiles[index], updates));
         await this.saveAll(data);
         console.log('[存储] 更新资料:', profileId);
-        return true;
+        return changes ? { values: changes.map(({ path }) => path.reduce((parent,key) => parent?.[key], data.profiles[index]) ?? null) } : true;
       }
       console.warn('[存储] 未找到资料:', profileId);
       return false;
@@ -531,12 +579,13 @@ class StorageManager {
   // 删除资料
   async deleteProfile(profileId) {
     try {
-      const data = await this.loadAll();
+      const data = await this.loadAll(false);
       if (data.profiles.length <= 1) {
         console.warn('[存储] 至少保留一份资料');
         return false;
       }
       const removed = data.profiles.find(p => p.id === profileId);
+      if (!removed) return false;
       data.profiles = data.profiles.filter(p => p.id !== profileId);
       if (data.activeProfileId === profileId) {
         data.activeProfileId = data.profiles[0].id;
@@ -554,7 +603,7 @@ class StorageManager {
   // 切换激活资料
   async setActiveProfile(profileId) {
     try {
-      const data = await this.loadAll();
+      const data = await this.loadAll(false);
       if (data.profiles.find(p => p.id === profileId)) {
         data.activeProfileId = profileId;
         await this.saveAll(data);
@@ -572,7 +621,7 @@ class StorageManager {
   // 获取设置
   async getSettings() {
     try {
-      const data = await this.loadAll();
+      const data = await this.loadAll(false);
       return data?.settings || {};
     } catch (error) {
       console.error('[存储] 获取设置失败:', error);
@@ -583,8 +632,11 @@ class StorageManager {
   // 更新设置
   async updateSettings(updates) {
     try {
-      const data = await this.loadAll();
-      data.settings = { ...data.settings, ...updates };
+      const data = await this.loadAll(false);
+      const previous = data.settings;
+      data.settings = { ...previous, ...updates };
+      if (this.credentialEndpoint(previous) !== this.credentialEndpoint(data.settings) &&
+          (!Object.hasOwn(updates, 'aiApiKey') || updates.aiApiKey === previous.aiApiKey)) data.settings.aiApiKey = '';
       await this.saveAll(data);
       console.log('[存储] 更新设置');
     } catch (error) {
@@ -596,7 +648,7 @@ class StorageManager {
   // 添加教育经历
   async addEducation(profileId) {
     try {
-      const data = await this.loadAll();
+      const data = await this.loadAll(false);
       const profile = data.profiles.find(p => p.id === profileId);
       if (profile) {
         profile.education.push({
@@ -627,7 +679,7 @@ class StorageManager {
   // 删除教育经历
   async deleteEducation(profileId, eduId) {
     try {
-      const data = await this.loadAll();
+      const data = await this.loadAll(false);
       const profile = data.profiles.find(p => p.id === profileId);
       if (profile) {
         profile.education = profile.education.filter(e => e.id !== eduId);
@@ -644,7 +696,7 @@ class StorageManager {
   // 添加工作经历
   async addWorkExperience(profileId) {
     try {
-      const data = await this.loadAll();
+      const data = await this.loadAll(false);
       const profile = data.profiles.find(p => p.id === profileId);
       if (profile) {
         profile.workExperience.push({
@@ -672,7 +724,7 @@ class StorageManager {
   // 删除工作经历
   async deleteWorkExperience(profileId, workId) {
     try {
-      const data = await this.loadAll();
+      const data = await this.loadAll(false);
       const profile = data.profiles.find(p => p.id === profileId);
       if (profile) {
         profile.workExperience = profile.workExperience.filter(w => w.id !== workId);
@@ -689,7 +741,7 @@ class StorageManager {
   // 添加项目经历
   async addProject(profileId) {
     try {
-      const data = await this.loadAll();
+      const data = await this.loadAll(false);
       const profile = data.profiles.find(p => p.id === profileId);
       if (profile) {
         profile.projects.push({
@@ -718,7 +770,7 @@ class StorageManager {
   // 删除项目经历
   async deleteProject(profileId, projectId) {
     try {
-      const data = await this.loadAll();
+      const data = await this.loadAll(false);
       const profile = data.profiles.find(p => p.id === profileId);
       if (profile) {
         profile.projects = profile.projects.filter(p => p.id !== projectId);
@@ -738,8 +790,9 @@ class StorageManager {
 
   // Applications use a separate key so profile saves cannot overwrite tracker changes.
   async getSubmissions() {
-    const data = await this.loadAll();
-    return Array.isArray(data?.submissions) ? data.submissions : [];
+    const canonical = (await chrome.storage.local.get('yanyuSubmissionsV1')).yanyuSubmissionsV1;
+    if (Array.isArray(canonical)) return canonical;
+    return (await this.loadAll(false))?.submissions || [];
   }
 
   async mutateSubmissions(mutator) {
@@ -788,9 +841,7 @@ class StorageManager {
     const record = { id: this.generateId(), name: file.name, blob };
     await attachmentStore.put(record);
     const check = await attachmentStore.get(record.id);
-    const expected = new Uint8Array(await blob.arrayBuffer());
-    const actual = check && new Uint8Array(await check.blob.arrayBuffer());
-    if (!actual || actual.length !== expected.length || actual.some((byte, i) => byte !== expected[i])) {
+    if (!await attachmentStore.matches(blob, check?.blob)) {
       await attachmentStore.remove(record.id);
       throw new Error('附件写入核对失败');
     }
@@ -814,11 +865,11 @@ class StorageManager {
 
   async saveAttachment(profileId, kind, file, replaceId) {
     if (!['resume', 'idPhoto', 'lifePhoto', 'works'].includes(kind)) throw new Error('未知附件用途');
-    const data = await this.loadAll();
+    const data = await this.loadAll(false);
     const profile = data.profiles.find(p => p.id === profileId);
     if (!profile) throw new Error('资料不存在');
     const old = kind === 'works' ? profile.attachments.works.find(f => f.id === replaceId) : profile.attachments[kind];
-    if (kind === 'works' && replaceId && !old) throw new Error('原附件不存在');
+    if (kind === 'works' ? replaceId && !old : replaceId !== undefined && (old?.id ?? null) !== replaceId) throw new Error('附件已在其他页面修改，请查看当前附件后重试');
     if (/Photo$/.test(kind) && !attachmentStore.decode(file).type.startsWith('image/')) throw new Error('照片附件必须是图片');
     const ref = await this.writeAttachment(file);
     if (kind === 'works') profile.attachments.works = [...profile.attachments.works.filter(f => f.id !== replaceId), ref];
@@ -831,7 +882,7 @@ class StorageManager {
   }
 
   async getAttachment(profileId, id) {
-    const data = await this.loadAll();
+    const data = await this.loadAll(false);
     const profile = data.profiles.find(p => p.id === profileId);
     if (!profile || !this.attachmentRefs(profile).some(f => f.id === id)) throw new Error('附件引用不存在');
     const file = await attachmentStore.get(id);
@@ -841,10 +892,11 @@ class StorageManager {
 
   async deleteAttachment(profileId, kind, id) {
     if (!['resume', 'idPhoto', 'lifePhoto', 'works'].includes(kind)) throw new Error('未知附件用途');
-    const data = await this.loadAll();
+    const data = await this.loadAll(false);
     const profile = data.profiles.find(p => p.id === profileId);
     if (!profile) throw new Error('资料不存在');
     const old = kind === 'works' ? profile.attachments.works.find(f => f.id === id) : profile.attachments[kind];
+    if (!old || old.id !== id) throw new Error('附件已在其他页面修改，请查看当前附件后重试');
     if (kind === 'works') profile.attachments.works = profile.attachments.works.filter(f => f.id !== id);
     else profile.attachments[kind] = null;
     if (kind === 'resume') { profile.resumeFile = null; profile.resumeFileName = ''; }
@@ -875,7 +927,7 @@ class StorageManager {
           if (!encoded || encoded.name !== ref.name || encoded.size !== ref.size || encoded.type !== ref.type) {
             throw new Error(`「${profile.name}」的附件无法核对：${ref.name}`);
           }
-          attachmentContents[ref.id] = encoded;
+          attachmentContents[ref.id] = { ...encoded, sha256: await attachmentStore.checksum(file.blob) };
         }
       }
       const settings = options.includeSettings === false ? {} : { ...data.settings };
@@ -898,8 +950,9 @@ class StorageManager {
     }
   }
 
-  parseBackup(jsonString) {
+  async parseBackup(jsonString) {
       const importedData = JSON.parse(jsonString);
+      if (importedData && Array.isArray(importedData.profiles) && !Object.hasOwn(importedData, 'settings')) importedData.settings = {};
       if (!this.validateData(importedData)) {
         throw new Error('数据格式不正确');
       }
@@ -915,7 +968,9 @@ class StorageManager {
         for (const ref of this.attachmentRefs(profile)) {
           const file = importedData.attachmentContents?.[ref.id];
           if (!file || ref.name !== file.name || ref.size !== file.size || ref.type !== file.type) throw new Error('附件引用核对失败');
-          if (attachmentStore.decode(file).type !== file.type) throw new Error('附件类型核对失败');
+          const blob = attachmentStore.decode(file);
+          if (blob.type !== file.type) throw new Error('附件类型核对失败');
+          if (Object.hasOwn(file,'sha256') && (typeof file.sha256 !== 'string' || await attachmentStore.checksum(blob) !== file.sha256)) throw new Error('附件内容校验失败，请重新选择备份');
         }
         if (profile.resumeFile?.startsWith('data:')) attachmentStore.decode({ name: profile.resumeFileName || 'resume.pdf', dataUrl: profile.resumeFile });
       }
@@ -923,7 +978,7 @@ class StorageManager {
   }
 
   async previewBackup(jsonString) {
-    const backup = this.parseBackup(jsonString);
+    const backup = await this.parseBackup(jsonString);
     const current = await this.loadAll();
     const ids = new Set(current.profiles.map(profile => profile.id));
     const existingRows = new Set((current.submissions || []).map(row => row.id));
@@ -941,7 +996,7 @@ class StorageManager {
 
   async importData(jsonString, options = {}) {
     try {
-      const importedData = this.parseBackup(jsonString);
+      const importedData = await this.parseBackup(jsonString);
       const existingData = await this.loadAll();
       const updateIds = new Set(Array.isArray(options.updateIds) ? options.updateIds : []);
       const existing = new Map(existingData.profiles.map(profile => [profile.id, profile]));
@@ -965,17 +1020,34 @@ class StorageManager {
             created.push(replacement.id);
             Object.assign(ref, replacement);
           }
+          if (profile.resumeFile?.startsWith('data:')) {
+            if (!profile.attachments?.resume) {
+              const ref = await this.writeAttachment({ name: profile.resumeFileName || 'resume.pdf', dataUrl: profile.resumeFile });
+              created.push(ref.id);
+              profile.attachments = { ...profile.attachments, resume: ref };
+            }
+            profile.resumeFile = null;
+            profile.resumeFileName = '';
+          }
         }
         const merged = new Map(existing);
-        for (const profile of selected) merged.set(profile.id, profile);
+        for (const profile of selected) merged.set(profile.id, existing.has(profile.id) ? mergeProfile(existing.get(profile.id), profile) : profile);
         existingData.profiles = [...merged.values()];
         if (selected.length) existingData.activeProfileId = selected.find(profile => profile.id === importedData.activeProfileId)?.id || selected[0].id;
+        const previousEndpoint = this.credentialEndpoint(existingData.settings);
         if (options.restoreSettings === true) {
           for (const [key, value] of Object.entries(importedData.settings)) {
             if (key !== 'aiApiKey' && Object.hasOwn(existingData.settings, key)) existingData.settings[key] = value;
           }
         }
-        if (options.restoreApiKey === true && typeof importedData.settings.aiApiKey === 'string') existingData.settings.aiApiKey = importedData.settings.aiApiKey;
+        const destination = this.credentialEndpoint(existingData.settings);
+        if (previousEndpoint !== destination) existingData.settings.aiApiKey = '';
+        if (options.restoreApiKey === true && typeof importedData.settings.aiApiKey === 'string' && importedData.settings.aiApiKey) {
+          if (!importedData.settings.aiProvider || this.credentialEndpoint(importedData.settings) !== destination) {
+            throw new Error('备份密钥与当前服务商或 API 地址不匹配，请同时恢复相应设置。');
+          }
+          existingData.settings.aiApiKey = importedData.settings.aiApiKey;
+        }
 
         // Restore profile and tracker changes in one storage write; keep existing IDs.
         const restore = async () => {
@@ -1004,6 +1076,14 @@ class StorageManager {
   }
 
   // 清空所有数据（危险操作）
+  credentialEndpoint(settings) {
+    const provider = settings.aiProvider || 'deepseek';
+    const url = typeof resumeParser !== 'undefined' ? resumeParser.getProvider(settings).url : settings.aiApiUrl || '';
+    let endpoint = String(url).trim();
+    try { const parsed = new URL(endpoint); parsed.hash = ''; endpoint = parsed.href; } catch {}
+    return JSON.stringify([provider, endpoint]);
+  }
+
   async clearAll() {
     return new Promise((resolve, reject) => {
       chrome.storage.local.remove([this.storageKey, "yanyuSubmissionsV1"], () => {
@@ -1019,7 +1099,7 @@ class StorageManager {
 
   // 获取存储使用情况
   async getStorageInfo() {
-    const bytes = await new Promise(resolve => chrome.storage.local.getBytesInUse(this.storageKey, resolve));
+    const bytes = await new Promise((resolve, reject) => chrome.storage.local.getBytesInUse([this.storageKey,'yanyuSubmissionsV1'], value => chrome.runtime.lastError ? reject(new Error(chrome.runtime.lastError.message)) : resolve(value)));
     const attachmentBytes = (await attachmentStore.all()).reduce((sum, file) => sum + file.blob.size, 0);
     const estimate = await navigator.storage.estimate();
     return { bytes, attachmentBytes, sizeInMB: ((bytes + attachmentBytes) / 1024 / 1024).toFixed(2),

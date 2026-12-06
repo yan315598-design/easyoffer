@@ -6,11 +6,22 @@ let currentProfile = null;
 let allProfiles = [];
 let activeProfileId = null;
 let aiKeySaveTimer = null;
+const pasteByProfile = new Map();
+function invalidateProviderKey() {
+  clearTimeout(aiUrlSaveTimer);
+  clearTimeout(aiKeySaveTimer);
+  modelFetchSeq++;
+  cancelOngoingAiParse();
+  document.getElementById('aiApiKey').value = '';
+  const btn = document.getElementById('refreshModelsBtn');
+  if (btn) { btn.disabled = false; btn.textContent = '获取可用模型'; }
+}
 let aiUrlSaveTimer = null;
 let aiModelSaveTimer = null;
 let profileSaveTimer = null;
 let profileDirty = false;
 let profileEditRevision = 0;
+let profileBaseline = null;
 let pendingProfileSave = Promise.resolve(true);
 let editorDocumentId = null;
 let savedAiSettingsFingerprint = null;
@@ -108,9 +119,7 @@ function applyAiSettings(response) {
   document.getElementById('aiApiUrl').value = settings.aiApiUrl || '';
   document.getElementById('aiSettings').style.display = settings.aiEnabled ? 'block' : 'none';
   populateModelSelect(settings.aiModel ? [settings.aiModel] : [], settings.aiModel || '');
-  if (settings.aiApiKey && settings.aiEnabled) {
-    refreshModelList({ silent: true });
-  }
+  // Opening a workspace or changing resumes does not contact a model provider.
 }
 
 async function initTheme() {
@@ -271,6 +280,24 @@ function collectAiSettingsFromDom() {
   };
 }
 
+function optionsAiIntent(settings, purpose, owner, stillHere = () => true) {
+  const expectedSettings = aiConnectionParts(settings, purpose);
+  let aiRevision;
+  const local = () => {
+    const current = collectAiSettingsFromDom();
+    if (!stillHere() || owner && currentProfile?.id !== owner || !current.aiEnabled && purpose !== 'model_list' ||
+        JSON.stringify(aiConnectionParts(current, purpose)) !== JSON.stringify(expectedSettings))
+      throw new Error('简历或模型设置已更改，请重新开始');
+  };
+  return bindAiIntent(settings, purpose, owner, async () => {
+    local();
+    const response = await sendMessage({action:'validateAiIntent', purpose, profileId:owner, expectedSettings, aiRevision});
+    if (!response?.success) throw new Error(response?.error || '无法确认当前 AI 请求');
+    aiRevision = response.aiRevision;
+    local();
+  });
+}
+
 function isPromptModelText(str) {
   return typeof str === 'string' && (/^请.*(?:填入|输入|选择)/.test(str) || str.includes('火山方舟') || /Endpoint ID \(ep-/i.test(str));
 }
@@ -375,7 +402,9 @@ async function refreshModelList({ silent = false } = {}) {
   }
 
   try {
-    const models = await resumeParser.listModels(settings);
+    if (!await autoSaveAiSettings() || seq !== modelFetchSeq) return [];
+    const guard = optionsAiIntent(settings,'model_list',null,() => seq === modelFetchSeq);
+    const models = await resumeParser.listModels(guard);
     if (seq !== modelFetchSeq) return models;
     populateModelSelect(models, previous);
     const chosen = getSelectedModel();
@@ -439,6 +468,13 @@ async function loadProfiles() {
   if (!response.success) return;
 
   allProfiles = response.profiles || [];
+  if (activeProfileId !== response.activeProfileId) {
+    const paste = document.getElementById('resumeText');
+    if (paste && activeProfileId) pasteByProfile.set(activeProfileId, paste.value);
+    clearSelectedAiResumeFile();
+    if (paste) paste.value = pasteByProfile.get(response.activeProfileId) || '';
+    for (const key of pasteByProfile.keys()) if (!allProfiles.some(p=>p.id===key)) pasteByProfile.delete(key);
+  }
   activeProfileId = response.activeProfileId;
   // “主动添加模块”是当前资料的工作区状态，不应泄漏到下一份资料。
 
@@ -473,6 +509,8 @@ function renderNavCustomDropdown() {
   }
 
   nameLabel.textContent = currentProfile.name || '默认资料';
+  const greetingSource = document.getElementById('greetingSource');
+  if (greetingSource) greetingSource.textContent = '当前简历「' + nameLabel.textContent + '」。生成时发送姓名、求职方向、教育和职业经历摘要。';
   updateRailProfileCard();
   menu.innerHTML = '';
 
@@ -550,15 +588,52 @@ function upgradeToAppleSelect(select) {
 
   const popover = document.createElement('div');
   popover.className = 'apple-custom-select-popover';
+  popover.id = 'options-' + generateId();
+  popover.setAttribute('role','listbox');
+  if (fieldLabel) popover.setAttribute('aria-label',fieldLabel);
+  trigger.setAttribute('aria-haspopup','listbox');
+  trigger.setAttribute('aria-controls',popover.id);
+  const expanded = () => box.classList.contains('is-open');
+  const syncOpen = () => trigger.setAttribute('aria-expanded',String(expanded()));
+  new MutationObserver(syncOpen).observe(box,{attributes:true,attributeFilter:['class']});
+  syncOpen();
+  box.addEventListener('keydown', event => {
+    if (select.disabled) return;
+    const key = event.key;
+    if (key === 'Escape' || key === 'Tab') {
+      if (expanded()) { box.classList.remove('is-open'); trigger.focus(); }
+      if (key === 'Escape') event.preventDefault();
+      return;
+    }
+    if (!['ArrowUp','ArrowDown','Home','End','Enter',' '].includes(key)) return;
+    event.preventDefault();
+    const opening = !expanded();
+    if (opening) trigger.click();
+    const items = [...popover.children].filter(el=>el.getAttribute('aria-disabled')!=='true');
+    if (!items.length) return;
+    let index = items.indexOf(document.activeElement);
+    if (index<0) index = Math.max(0,items.findIndex(el=>el.getAttribute('aria-selected')==='true'));
+    if (key==='ArrowDown') index=Math.min(items.length-1,index+1);
+    if (key==='ArrowUp') index=Math.max(0,index-1);
+    if (key==='Home') index=0;
+    if (key==='End') index=items.length-1;
+    if (!opening && (key==='Enter'||key===' ')) { items[index].click(); trigger.focus(); }
+    else items[index].focus();
+  });
 
   function renderOptions() {
     popover.innerHTML = '';
+    trigger.disabled = select.disabled;
     const selectedOption = select.options[select.selectedIndex] || select.options[0];
     label.textContent = selectedOption ? selectedOption.text : (select.placeholder || '请选择');
 
     Array.from(select.options).forEach((opt, idx) => {
       const optionItem = document.createElement('div');
       const isSelected = opt.selected || idx === select.selectedIndex;
+      optionItem.tabIndex = -1;
+      optionItem.setAttribute('role','option');
+      optionItem.setAttribute('aria-selected',String(isSelected));
+      optionItem.setAttribute('aria-disabled',String(opt.disabled));
       optionItem.className = 'apple-custom-select-option' + (isSelected ? ' selected' : '');
       optionItem.innerHTML = `
         <span>${html(opt.text)}</span>
@@ -567,7 +642,9 @@ function upgradeToAppleSelect(select) {
 
       optionItem.addEventListener('click', (e) => {
         e.stopPropagation();
+        if (opt.disabled || select.disabled) return;
         box.classList.remove('is-open');
+        trigger.focus();
         if (select.value !== opt.value) {
           select.value = opt.value;
           select.dispatchEvent(new Event('change', { bubbles: true }));
@@ -733,13 +810,11 @@ async function loadAISettings() {
   document.getElementById('aiApiUrl').value = settings.aiApiUrl || '';
   document.getElementById('aiSettings').style.display = settings.aiEnabled ? 'block' : 'none';
   populateModelSelect(settings.aiModel ? [settings.aiModel] : [], settings.aiModel || '');
-  if (settings.aiApiKey && settings.aiEnabled) {
-    refreshModelList({ silent: true });
-  }
+  // Opening a workspace or changing resumes does not contact a model provider.
   savedAiSettingsFingerprint = JSON.stringify(collectAiSettingsFromDom());
 }
 
-function loadProfileToForm(profile) {
+function loadProfileToForm(profile, { resetBaseline = true } = {}) {
   parsedEntrySections.clear();
   const info = profile.basicInfo || {};
   setInputValue('fullName', info.fullName);
@@ -807,6 +882,7 @@ function loadProfileToForm(profile) {
   initAllAppleSelects();
   // 概览卡片、侧栏模块导航与右栏简历信息同步当前资料
   refreshWorkspaceUi();
+  if (resetBaseline) profileBaseline = { id: profile.id, stored: structuredClone(profile), form: structuredClone(collectProfileUpdates()) };
 }
 
 // 经历条目沿用现有表单与保存逻辑，仅增加可折叠容器，避免长卡片占满屏幕。
@@ -1604,12 +1680,17 @@ function bindEvents() {
   if (regenerateGreetingBtn) {
     regenerateGreetingBtn.addEventListener('click', async () => {
       const btn = regenerateGreetingBtn;
+      const owner = currentProfile?.id;
+      if (!owner) return;
+      const generation = aiParseRunSeq;
+      const stillHere = () => owner === currentProfile?.id && generation === aiParseRunSeq;
       const resp = await sendMessage({ action: 'getSettings' });
       const settings = resp?.settings || {};
       if (!settings.aiEnabled || !settings.aiApiKey) {
         showToast('请先在上方启用 AI 并填写 API Key', 'warning');
         return;
       }
+      if (!stillHere()) return;
       const originalHtml = btn.innerHTML;
       btn.disabled = true;
       btn.innerHTML = '<div class="spinner-ring" style="width:12px;height:12px;border-width:2px;display:inline-block;"></div><span>生成中...</span>';
@@ -1617,9 +1698,10 @@ function bindEvents() {
 
       try {
         const profileData = collectProfileUpdates();
-        const rawText = document.getElementById('resumeText')?.value.trim();
-        const inputData = (rawText && rawText.length > 50) ? rawText : profileData;
-        const greeting = await resumeParser.generateHrGreeting(inputData, settings);
+        const guard = optionsAiIntent(settings,'hr_greeting',owner,stillHere);
+        const greeting = await resumeParser.generateHrGreeting(profileData, guard);
+        await guard[AI_BINDING].assertCurrent();
+        if (!stillHere()) return;
 
         const targetEl = document.getElementById('hrGreetingText');
         if (targetEl) {
@@ -1669,9 +1751,11 @@ function bindEvents() {
     autoSaveAiSettings();
   });
   document.getElementById('aiProvider').addEventListener('change', async () => {
+    invalidateProviderKey();
+    document.getElementById('aiApiUrl').value = '';
     populateModelSelect([], '');
     document.getElementById('aiModelCustom').value = '';
-    setModelHint('提供商已切换，请重新获取可用模型');
+    setModelHint('提供商已切换，请输入该服务的 API Key');
     await autoSaveAiSettings();
     if (document.getElementById('aiApiKey').value.trim()) {
       refreshModelList({ silent: true });
@@ -1686,6 +1770,9 @@ function bindEvents() {
     }, 600);
   });
   document.getElementById('aiApiUrl').addEventListener('input', () => {
+    invalidateProviderKey();
+    setModelHint('接口地址已修改，请输入该接口的 API Key');
+    autoSaveAiSettings();
     clearTimeout(aiUrlSaveTimer);
     aiUrlSaveTimer = setTimeout(async () => {
       await autoSaveAiSettings();
@@ -1733,6 +1820,9 @@ async function switchProfile(profileId) {
     clearSelectedAiResumeFile();
     await loadProfiles();
     showToast('已切换资料', 'success');
+  } else {
+    document.getElementById('profileSelect').value = activeProfileId;
+    showToast(response.error || '无法切换简历', 'error');
   }
 }
 
@@ -1773,7 +1863,7 @@ async function renameCurrentProfile() {
   const response = await sendMessage({
     action: 'updateProfile',
     profileId: activeProfileId,
-    updates: { name: trimmed }
+    changes: [{ path:['name'], before:oldName, value:trimmed }]
   });
 
   if (response && response.success) {
@@ -1786,7 +1876,7 @@ async function renameCurrentProfile() {
     renderNavCustomDropdown();
     showToast(`✅ 资料档案已重命名为: 「${trimmed}」`, 'success');
   } else {
-    showToast('重命名失败，请重试', 'error');
+    showToast(response?.error || '重命名失败，请重试', 'error');
   }
 }
 
@@ -1980,7 +2070,7 @@ function saveProfile({ silent = false } = {}) {
   for (const key of ['education', 'workExperience', 'projects']) {
     if (!parsedEntrySections.has(key)) delete updates[key];
   }
-  const snapshot = { silent, profileId: activeProfileId, updates,
+  const snapshot = { silent, profileId: activeProfileId, updates, baseline: profileBaseline,
     settings: JSON.stringify(settings) === savedAiSettingsFingerprint ? null : settings, revision: profileEditRevision };
   pendingProfileSave = pendingProfileSave.catch(() => false).then(() => persistProfile(snapshot));
   return pendingProfileSave;
@@ -2021,7 +2111,13 @@ chrome.runtime.onMessage.addListener((request, _sender, respond) => {
     clearTimeout(profileSaveTimer);
     (async () => {
       try {
-        if (request.success) { profileDirty = false; cancelOngoingAiParse(); await loadProfiles(); }
+        if (request.success) {
+          profileDirty = false;
+          cancelOngoingAiParse();
+          await loadProfiles();
+          applyAiSettings(await sendMessage({ action: 'getSettings' }));
+          savedAiSettingsFingerprint = JSON.stringify(collectAiSettingsFromDom());
+        }
         respond({ success: true });
       } finally { document.body.inert = false; }
     })().catch(error => respond({ success: false, error: error.message }));
@@ -2029,7 +2125,7 @@ chrome.runtime.onMessage.addListener((request, _sender, respond) => {
   }
 });
 
-function backupChoiceDialog(title, summary, choices, confirmText) {
+function backupChoiceDialog(title, summary, choices, confirmText, exclusive = false) {
   return new Promise(resolve => {
     const dialog = document.createElement('dialog');
     dialog.className = 'backup-choice-dialog';
@@ -2042,7 +2138,8 @@ function backupChoiceDialog(title, summary, choices, confirmText) {
     const inputs = choices.map(choice => {
       const label = document.createElement('label');
       const input = document.createElement('input');
-      input.type = 'checkbox';
+      input.type = exclusive ? 'radio' : 'checkbox';
+      if (exclusive) input.name = 'backup-choice';
       input.checked = !!choice.checked;
       label.append(input, document.createTextNode(choice.label));
       list.append(label);
@@ -2086,17 +2183,18 @@ async function exportBackup(event) {
       if (!options.profileIds.length) throw new Error('请至少选择一份简历');
       for (const key of ['includeAttachments', 'includeSubmissions', 'includeSettings']) options[key] = scope[key];
     }
-    const response = await sendMessage({ action: 'exportData', options });
+    const response = await sendMessage({ action: 'exportData', options, transfer: true });
     if (!response?.success) throw new Error(response?.error || '请重试');
-    const backup = JSON.parse(response.data);
-    const blob = new Blob([response.data], { type: 'application/json' });
+    let blob;
+    try { blob = await backupDirectory.openTransfer(response.transferToken); }
+    finally { await backupDirectory.discard(response.transferToken); }
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
     a.download = `易offer-${partial ? '部分' : '全部'}备份_${new Date().toISOString().slice(0, 10)}.json`;
     a.click();
     URL.revokeObjectURL(url);
-    showToast(`已开始下载 ${backup.profiles.length} 份简历的备份`, 'success');
+    showToast(`已开始下载 ${options.profileIds?.length ?? allProfiles.length} 份简历的备份`, 'success');
   } catch (error) {
     showToast('导出失败：' + error.message, 'error');
   }
@@ -2104,9 +2202,10 @@ async function exportBackup(event) {
 
 async function importBackup(file) {
   if (!file) return;
+  let transferToken;
   try {
-    const data = await file.text();
-    const check = await sendMessage({ action: 'previewBackup', data });
+    transferToken = await backupDirectory.stage(file);
+    const check = await sendMessage({ action: 'previewBackup', transferToken });
     if (!check?.success) throw new Error(check?.error || '备份无法预览');
     const preview = check.preview;
     const conflicts = preview.profiles.filter(profile => profile.conflict);
@@ -2118,15 +2217,31 @@ async function importBackup(file) {
     if (!selected) return;
     const options = { updateIds: conflicts.filter(profile => selected[`update:${profile.id}`]).map(profile => profile.id),
       restoreSettings: selected.restoreSettings, restoreApiKey: selected.restoreApiKey };
-    const response = await sendMessage({ action: 'importData', data, options });
+    const response = await sendMessage({ action: 'importData', transferToken, options });
     if (!response?.success) throw new Error(response?.error || '数据格式不匹配');
     showToast(`恢复完成 · 新增 ${response.added} · 更新 ${response.updated} · 跳过 ${response.skipped}`, 'success');
   } catch (error) {
     showToast('导入失败：' + error.message, 'error');
-  }
+  } finally { if (transferToken) await backupDirectory.discard(transferToken); }
 }
 
-async function persistProfile({ silent, profileId, updates, settings, revision }) {
+function profileChanges(form, baseline) {
+  const changes = [];
+  const visit = (value, before, stored, path) => {
+    if (JSON.stringify(value) === JSON.stringify(before)) return;
+    if (value && typeof value === 'object' && !Array.isArray(value)) {
+      for (const [key, next] of Object.entries(value)) visit(next, before?.[key], stored?.[key], [...path, key]);
+    } else {
+      changes.push({ path, value, before: stored ?? null });
+    }
+  };
+  for (const [key, value] of Object.entries(form)) {
+    if (!['id','name','lastUsedAt','updatedAt','createdAt'].includes(key)) visit(value, baseline.form[key], baseline.stored[key], [key]);
+  }
+  return changes;
+}
+
+async function persistProfile({ silent, profileId, updates, baseline, settings, revision }) {
   if (!profileId) {
     if (!silent) showToast('没有可保存的资料', 'error');
     return false;
@@ -2134,11 +2249,22 @@ async function persistProfile({ silent, profileId, updates, settings, revision }
 
 
   try {
+    if (!baseline || baseline.id !== profileId) throw new Error('当前简历尚未加载完成');
+    const changes = profileChanges(updates, baseline);
     const response1 = await sendMessage({
       action: 'updateProfile',
       profileId,
-      updates
+      changes
     });
+    if (response1.success) {
+      for (const [index, change] of changes.entries()) {
+        for (const snapshot of [baseline.form, baseline.stored]) {
+          let target = snapshot;
+          for (const key of change.path.slice(0, -1)) target = target[key] ??= {};
+          target[change.path.at(-1)] = structuredClone(snapshot === baseline.stored && response1.values ? response1.values[index] : change.value);
+        }
+      }
+    }
     const response2 = settings ? await sendMessage({ action: 'updateSettings', settings }) : { success: true };
     if (settings && response2.success) savedAiSettingsFingerprint = JSON.stringify(settings);
 
@@ -2274,8 +2400,8 @@ function setAiFileStatus(message, state = 'selected') {
   status.className = `ai-file-status is-${state}`;
 }
 
-function clearSelectedAiResumeFile({ keepStatus = false } = {}) {
-  cancelOngoingAiParse();
+function clearSelectedAiResumeFile({ keepStatus = false, completed = false } = {}) {
+  if (!completed) cancelOngoingAiParse();
   selectedAiResumeFile = null;
   const input = document.getElementById('aiResumeFile');
   if (input) input.value = '';
@@ -2359,7 +2485,9 @@ async function parseResumeText() {
     return;
   }
 
-  await autoSaveAiSettings();
+  const owner = currentProfile?.id;
+  const runId = ++aiParseRunSeq;
+  if (!owner || !await autoSaveAiSettings() || owner !== currentProfile?.id || runId !== aiParseRunSeq) return;
 
   const btn = document.getElementById('parseTextBtn');
   const originalText = btn.innerHTML;
@@ -2370,16 +2498,15 @@ async function parseResumeText() {
     appLog.info('options', 'parse.click', resumeFile ? `开始解析文件 ${resumeFile.name}` : '开始解析粘贴文本');
   }
 
-  const runId = ++aiParseRunSeq;
-
   try {
     let parsedData;
     let parseResult = null;
+    const guard = optionsAiIntent(settings,'resume_parse',owner,() => runId === aiParseRunSeq);
     if (resumeFile) {
       if (/\.pdf$/i.test(resumeFile.name) || resumeFile.type === 'application/pdf') {
         await ensurePdfJs();
       }
-      parseResult = await resumeParser.parseFileWithAI(resumeFile, settings, {
+      parseResult = await resumeParser.parseFileWithAI(resumeFile, guard, {
         fallbackText: resumeText,
         onProgress: (progress) => handleAiParseProgress(progress, btn)
       });
@@ -2391,18 +2518,19 @@ async function parseResumeText() {
 
       if (parseResult.inputMode === 'text') {
         resumeTextArea.value = parseResult.extractedText || '';
-        clearSelectedAiResumeFile({ keepStatus: true });
+        clearSelectedAiResumeFile({ keepStatus: true, completed:true });
         setAiFileStatus(`${parseResult.fileName} 已提取文字并解析。`, 'fallback');
       } else {
         setAiFileStatus(`${parseResult.fileName} 已由当前模型直接读取。`, 'direct');
       }
     } else {
-      parsedData = await resumeParser.parseWithAI(resumeText, settings);
+      parsedData = await resumeParser.parseWithAI(resumeText, guard);
 
       if (runId !== aiParseRunSeq) return;
     }
 
-    fillParsedData(parsedData);
+    await guard[AI_BINDING].assertCurrent();
+    if (!await reviewParsedResume(parsedData)) return;
     const saved = await saveProfile({ silent: true });
     if (saved) {
       const modeText = parseResult?.inputMode === 'file'
@@ -2430,139 +2558,6 @@ async function parseResumeText() {
     btn.disabled = false;
     btn.innerHTML = originalText;
   }
-}
-
-function fillParsedData(data) {
-  if (!currentProfile) {
-    throw new Error('当前没有资料，请先创建一份');
-  }
-  if (!data || typeof data !== 'object') {
-    throw new Error('AI 返回的数据格式不正确');
-  }
-
-  currentProfile = mergeProfile(currentProfile, collectProfileUpdates());
-  currentProfile.basicInfo = currentProfile.basicInfo || {};
-  const bi = data.basicInfo || {};
-  if (bi.homeAddress) {
-    currentProfile = mergeProfile(currentProfile, { basicInfo: { homeAddress: bi.homeAddress } });
-    setInputValue('homeAddress', currentProfile.basicInfo.homeAddress);
-  }
-  const basicFields = [
-    'fullName', 'firstName', 'lastName', 'phone', 'email', 'gender', 'idCard',
-    'politicalStatus', 'ethnicity', 'hometown', 'graduationDate', 'maritalStatus', 'currentCity',
-    'emergencyContact', 'emergencyRelation', 'emergencyPhone',
-    'city', 'state', 'country', 'zipCode', 'street',
-    'linkedin', 'github', 'website', 'twitter'
-  ];
-  basicFields.forEach((key) => {
-    if (bi[key]) {
-      setInputValue(key, bi[key]);
-      currentProfile.basicInfo[key] = bi[key];
-    }
-  });
-  if (bi.birthDate) {
-    const birth = toDateInput(bi.birthDate);
-    if (/^\d{4}-\d{2}(?:-\d{2})?$/.test(birth)) {
-      setInputValue('birthDate', birth);
-      currentProfile.basicInfo.birthDate = birth;
-    }
-  }
-
-  // 求职意向
-  currentProfile.jobIntention = currentProfile.jobIntention || {};
-  const ji = data.jobIntention || {};
-  ['expectedCity', 'expectedPosition', 'expectedIndustry', 'expectedSalary', 'currentSalary', 'availableDate', 'referralCode', 'referrerName', 'recruitSource', 'willingToTravel'].forEach(key => {
-    if (ji[key]) {
-      setInputValue(key, ji[key]);
-      currentProfile.jobIntention[key] = ji[key];
-    }
-  });
-
-  const languageList = document.querySelector('[data-ext-list="languageCertificates"]');
-  const languageEntries = languageList ? readExtendedList(languageList) : profileLanguageEntries(currentProfile);
-  for (const entry of profileLanguageEntries(data)) {
-    const keys = Object.keys(profileSchema.languageCertificates);
-    const matches = languageEntries.filter(item => {
-      const exam = languageEntryExam(entry);
-      const sameIdentity = exam ? exam === languageEntryExam(item) :
-        (entry.language || entry.name) ? entry.language === item.language && entry.name === item.name : entry.notes && entry.notes === item.notes;
-      return sameIdentity && keys.every(key => !entry[key] || !item[key] ||
-        (key === 'score' ? languageScoreKey(entry[key]) === languageScoreKey(item[key]) :
-          key === 'name' && exam ? true : entry[key] === item[key]));
-    });
-    if (matches.length === 1) {
-      for (const key of keys) if (!matches[0][key] && entry[key]) matches[0][key] = entry[key];
-    } else if (!matches.length) {
-      languageEntries.push({ ...entry, id: generateId() });
-    }
-  }
-  currentProfile.languageCertificates = languageEntries;
-
-  if (data.familyMembers && data.familyMembers.length) {
-    currentProfile.familyMembers = data.familyMembers.map((item) => ({ ...emptyFamilyMember(), ...item, id: generateId() }));
-    renderFamilyList(currentProfile.familyMembers);
-  }
-
-  if (data.certificates && data.certificates.length) {
-    currentProfile.certificates = normalizeCertificates(data.certificates);
-    renderCertificatesList(currentProfile.certificates);
-  }
-
-  // 荣誉奖项
-  if (data.awards && data.awards.length) {
-    currentProfile.awards = data.awards.map(item => ({ ...emptyAward(), ...item, id: generateId() }));
-    renderAwardsList(currentProfile.awards);
-  }
-
-  // 教育背景
-  if (data.education && data.education.length) {
-    parsedEntrySections.add('education');
-    currentProfile.education = data.education.map((item) => ({ ...emptyEducation(), ...item, id: generateId() }));
-    renderEducationList(currentProfile.education);
-  }
-
-  // 工作经历
-  if (data.workExperience && data.workExperience.length) {
-    parsedEntrySections.add('workExperience');
-    currentProfile.workExperience = data.workExperience.map((item) => ({ ...emptyWork(), ...item, id: generateId() }));
-    renderWorkList(currentProfile.workExperience);
-  }
-
-  // 项目经历
-  if (data.projects && data.projects.length) {
-    parsedEntrySections.add('projects');
-    currentProfile.projects = data.projects.map((item) => ({ ...emptyProject(), ...item, id: generateId() }));
-    renderProjectList(currentProfile.projects);
-  }
-
-  // 技能标签
-  if (data.skills && data.skills.length) {
-    currentProfile.skills = data.skills;
-    renderSkillsList(profileSkillEntries(currentProfile));
-  }
-
-  // 自我介绍
-  if (data.introduction) {
-    document.getElementById('introduction').value = data.introduction;
-    currentProfile.introTemplates = currentProfile.introTemplates || { default: '', custom: [] };
-    currentProfile.introTemplates.default = data.introduction;
-  }
-  for (const section of Object.keys(profileSchema)) {
-    if (profileListKeys.includes(section)) {
-      if (['campusPositions', 'campusActivities', 'trainings', 'papers', 'patents', 'openSource', 'customAnswers', 'declarations'].includes(section) && data[section]?.length) {
-        currentProfile[section] = data[section].map(item => ({ ...item, id: generateId() }));
-      }
-    } else {
-      for (const key of Object.keys(profileSchema[section])) {
-        if (data[section]?.[key]?.length) currentProfile[section][key] = data[section][key];
-      }
-    }
-  }
-  renderExtendedProfile(currentProfile);
-  // AI 解析完成可能发生在用户已返回概览或停留在解析页之后，统一刷新概览、导航与右栏计数。
-  refreshWorkspaceUi();
-  updateRailProfileCard();
-
 }
 
 async function deleteCurrentProfile() {
@@ -2634,7 +2629,9 @@ async function testAiConnection() {
 
   try {
     const startTime = Date.now();
-    const result = await resumeParser.testConnection(settings);
+    const guard = optionsAiIntent(settings,'connection_test',null);
+    const result = await resumeParser.testConnection(guard);
+    await guard[AI_BINDING].assertCurrent();
     const duration = Date.now() - startTime;
     btn.disabled = false;
     btn.innerHTML = '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="8"></circle><line x1="21" y1="21" x2="16.65" y2="16.65"></line></svg><span>测试连接</span>';
@@ -3103,7 +3100,18 @@ function collectExtendedProfile(updates) {
 async function changeAttachment(action, kind, extra) {
   const profileId = extra.profileId || activeProfileId;
   const response = await sendMessage({ action, profileId, kind, ...extra });
-  if (!response.success) throw new Error(response.error || '附件保存失败');
+  if (!response.success) {
+    if (profileId === activeProfileId && /其他页面修改/.test(response.error || '')) {
+      const latest = await sendMessage({ action: 'getAllProfiles' });
+      const profile = latest.profiles?.find(item => item.id === profileId);
+      if (profile && profileId === activeProfileId) {
+        currentProfile.attachments = profile.attachments;
+        renderAttachmentPanel();
+        updateResumeAttachmentUI(profile.attachments.resume?.name || '', profile.attachments.resume?.size || 0);
+      }
+    }
+    throw new Error(response.error || '附件保存失败');
+  }
   if (profileId === activeProfileId) {
     currentProfile.attachments = response.attachments;
     if (kind === 'resume') { currentProfile.resumeFile = null; currentProfile.resumeFileName = ''; }
@@ -3114,6 +3122,7 @@ async function changeAttachment(action, kind, extra) {
 
 async function saveAttachmentFile(kind, file, replaceId) {
   const profileId = activeProfileId;
+  if (kind !== 'works' && replaceId === undefined) replaceId = currentProfile.attachments?.[kind]?.id ?? null;
   const dataUrl = await new Promise((resolve, reject) => {
     const reader = new FileReader();
     reader.onload = () => resolve(reader.result); reader.onerror = () => reject(reader.error); reader.readAsDataURL(file);

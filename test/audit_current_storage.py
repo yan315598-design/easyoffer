@@ -114,7 +114,9 @@ def audit(repo):
             def snapshots():
                 return worker.evaluate("""async()=>{const dir=await backupDirectory.get(), rows=[];
                   for await(const f of dir.values()) {
-                    const blob=await f.getFile();
+                    if(f.kind!=='file' || !backupDirectory.isSnapshot(f.name)) continue;
+                    let blob;
+                    try {blob=await f.getFile();} catch(error) {if(error.name==='NotFoundError') continue;throw error;}
                     if(!blob.size) continue;
                     const text=await blob.text(); let obj;
                     try {obj=JSON.parse(text)} catch {continue}
@@ -132,6 +134,7 @@ def audit(repo):
                 assert resp["success"]
                 wait_n(i+1)
             rows=snapshots()
+            check("all three edits produced complete attachment snapshots",True,len(rows)>=3 and all(r[1]==262144 for r in rows))
             print("auto snapshots after upload and two city edits (JSON bytes, unchanged attachment bytes)",
                   json.dumps(rows),flush=True)
         finally:

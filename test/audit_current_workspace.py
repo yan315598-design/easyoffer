@@ -90,6 +90,8 @@ def run(repo):
             body='<title>阅读笔记</title><main><p id="stamp">阅读</p>'+'<em>示例文字</em>'*1800+'</main>'))
         reader.add_init_script('window.__CAPYBARA_DEMO__={profiles:[],settings:{}};'+CHROME_MOCK)
         reader.goto('https://fixture.example.test/notes')
+        reader.evaluate('''()=>{window.passiveMessages=[];const send=chrome.runtime.sendMessage;
+            chrome.runtime.sendMessage=(m,...a)=>{passiveMessages.push(m.action);return send.call(chrome.runtime,m,...a)};}''')
         for name in read_content_assets()[1]:
             reader.add_script_tag(path=str(EXT/name))
         reader.wait_for_timeout(3500)
@@ -101,6 +103,8 @@ def run(repo):
         for n in range(4):
             reader.locator('#stamp').evaluate('(el,n)=>el.textContent="阅读 "+n',n)
             reader.wait_for_timeout(750)
+        requests=reader.evaluate('passiveMessages')
+        check('ordinary page does not load profiles or credentials',not set(requests)&{'getAllProfiles','getActiveProfile','getSettings'},requests)
         calls = reader.evaluate('metaCalls')
         check('ordinary non-job updates avoid job metadata scans',calls==0,calls)
     print(f'passed={sum(checks)} failed={len(checks)-sum(checks)}')

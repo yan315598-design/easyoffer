@@ -396,6 +396,7 @@
 • 求职意向、英语四六级成绩、荣誉奖项与技能标签"></textarea>
         </div>
 
+        <p>点击解析会把选中的文件或粘贴的全文发送给设置中的模型服务。解析前可移除不希望发送的资料。</p>
         <button id="parseTextBtn" class="btn-gradient-full">
           <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
             <path d="M13 2L3 14h9l-1 8 10-12h-9l1-8z"></path>
@@ -432,6 +433,7 @@
             </div>
           </div>
           <div class="hr-greeting-body">
+            <p id="greetingSource"></p>
             <textarea id="hrGreetingText" rows="4" class="greeting-textarea" placeholder="AI 解析简历后将自动生成一段 200-300 字的精炼打招呼语（包含学历背景、实习高光、核心项目、重要竞赛/四六级高分、个人优势），可直接用于 BOSS直聘、智联招聘、牛客等与 HR 沟通..."></textarea>
             <div class="greeting-meta-bar">
               <span class="greeting-tip">💡 适用：BOSS直聘、智联直聊、牛客、前程无忧、猎聘打招呼开场白</span>
@@ -1059,6 +1061,7 @@
   <script src="../scripts/profile-completeness.js"></script>
   <script src="../scripts/backup-directory.js"></script>
   <script src="../scripts/resume-parser.js"></script>
+  <script src="parse-review.js"></script>
   <script src="options.js"></script>
   <script src="entry-editor.js"></script>
   <script src="date-controls.js"></script>

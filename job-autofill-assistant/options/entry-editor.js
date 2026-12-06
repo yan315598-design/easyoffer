@@ -114,6 +114,10 @@ async function writeResumeEntry(module, mutation) {
     if (!result?.success || !Array.isArray(result.entries)) throw new Error(result?.error || '经历保存失败，请重试');
     currentProfile[config.key] = result.entries;
     config.render(result.entries);
+    if (profileBaseline?.id === activeProfileId) {
+      profileBaseline.stored[config.key] = structuredClone(result.entries);
+      profileBaseline.form[config.key] = structuredClone(collectProfileUpdates()[config.key]);
+    }
     refreshSidebarModules();
     return true;
   } catch (error) {

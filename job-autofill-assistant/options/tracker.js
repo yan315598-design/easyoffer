@@ -17,6 +17,8 @@ function normalize(r) {
  const round = r.interviewRound || r.status;
  return {
    ...r,
+   date: calendarCell(r.date,false) ?? r.date,
+   nextEventAt: calendarCell(r.nextEventAt,true) ?? r.nextEventAt,
    id: r.id || uid(),
    status,
    interviewRound: status === '面试中' && interviewRounds.includes(round) ? round : '',
@@ -94,6 +96,26 @@ function csvSerialize(rows) {
    return '"' + (formulaPrefix.test(cell) ? "'" + cell : cell).replace(/"/g, '""') + '"';
  }).join(',')).join('\r\n');
 }
+// Keep import intent separate from normalized defaults used to display a new record.
+const csvFields = new WeakMap();
+function calendarCell(raw, withTime) {
+ if (!raw) return '';
+ const m = String(raw).trim().match(/^(\d{4})([-/])(\d{1,2})\2(\d{1,2})(?:[ T](\d{1,2}):(\d{2})(?::(\d{2}))?)?$/);
+ if (!m || withTime !== Boolean(m[5])) return null;
+ const [,ys,,ms,ds,hs,mins,secs] = m;
+ const [y,mo,d,h,min,s] = [ys,ms,ds,hs||0,mins||0,secs||0].map(Number);
+ const max = new Date(Date.UTC(y,mo,0)).getUTCDate();
+ if (mo<1 || mo>12 || d<1 || d>max || h>23 || min>59 || s>59) return null;
+ const pad = x => String(x).padStart(2,'0');
+ return ys+'-'+pad(mo)+'-'+pad(d)+(withTime ? 'T'+pad(h)+':'+pad(min)+(s?':'+pad(s):'') : '');
+}
+function importPatch(old, record, clearEmpty) {
+ const patch = {};
+ for (const [key,raw] of csvFields.get(record) || []) {
+   if (!['schemaVersion','history','id'].includes(key) && (raw !== '' || clearEmpty)) patch[key]=record[key];
+ }
+ return normalize({...old,...patch});
+}
 function csvRecords(text) {
  const [header, ...rows] = csvParse(text.replace(/^\uFEFF/, ''));
  if (!header?.includes('company') || !header.includes('position')) throw Error('CSV 需要 company 和 position 列');
@@ -111,7 +133,12 @@ function csvRecords(text) {
    if (!Array.isArray(history) || history.some(entry => !entry || typeof entry !== 'object')) {
      throw Error(`第 ${index + 2} 行的阶段历史格式异常`);
    }
-   return normalize({
+   for (const key of ['date','nextEventAt']) {
+     const value = calendarCell(record[key], key === 'nextEventAt');
+     if (value === null) throw Error(`第 ${index + 2} 行的 ${key} 日期不明确，请使用年-月-日及本地时分`);
+     record[key] = value;
+   }
+   const result = normalize({
      ...record,
      company: record.company.trim(),
      position: record.position.trim(),
@@ -120,6 +147,8 @@ function csvRecords(text) {
      source: 'csv',
      history
    });
+   csvFields.set(result, new Map(header.flatMap((key, i) => columns.includes(key) && i < row.length ? [[key,row[i]]] : [])));
+   return result;
  });
 }
 async function read(){const all=await chrome.storage.local.get([KEY,'yanyuSubmissionsV1']);const data=all[KEY] || {profiles:[],submissions:[]};if(Array.isArray(all.yanyuSubmissionsV1))data.submissions=all.yanyuSubmissionsV1;return data;}
@@ -291,6 +320,14 @@ async function mount(root, route = '#tracker'){
      </footer>
    </form>`);
    const form = d.querySelector('form');
+   for(const key of ['date','nextEventAt']) {
+     form.elements[key].addEventListener('input',()=>form.elements[key].dataset.dateTouched='true');
+     if (r[key] && calendarCell(r[key],key==='nextEventAt')===null) {
+       const tip=document.createElement('small');
+       tip.textContent='原记录的日期格式无法识别：'+String(r[key])+'。仅修改其他字段会保留原文。';
+       form.elements[key].after(tip);
+     }
+   }
    const status = form.elements.status;
    function syncStage() {
      d.querySelector('[data-outcome]').hidden = status.value !== '已结束';
@@ -310,6 +347,9 @@ async function mount(root, route = '#tracker'){
    form.onsubmit = async event => {
      event.preventDefault();
      const values = new FormData(form);
+     // Date controls cannot represent invalid legacy text. Preserve it on an unrelated edit.
+     for (const key of ['date','nextEventAt']) if (r[key] && !values.get(key) &&
+         calendarCell(r[key],key==='nextEventAt')===null && !form.elements[key].dataset.dateTouched) values.set(key,r[key]);
      const next = normalize({
        ...r, ...Object.fromEntries(values), id: r.id || uid(), confirmed: values.has('confirmed'),
        updatedAt: new Date().toISOString(), source: r.source || 'manual', history: [...(r.history || [])]
@@ -362,20 +402,23 @@ async function mount(root, route = '#tracker'){
      const preview = incoming.map(record => {
        const key = roleKey(record);
        const known = existing.get(record.id);
-       const same = known && columns.filter(key => !['schemaVersion','legacyStatus'].includes(key))
-         .every(key => snapshot(known[key] ?? '') === snapshot(record[key] ?? ''));
+       const merged = known && importPatch(known,record,true);
+       const changed = known ? [...csvFields.get(record).keys()].filter(key => !['schemaVersion','legacyStatus','id'].includes(key) &&
+         snapshot(known[key] ?? '') !== snapshot(key==='history'? record.history : merged[key] ?? '')) : [];
+       const same = known && !changed.length;
        const kind = ids.has(record.id) ? '文件内 ID 重复' : same ? '已存在' : known ? 'ID 冲突'
          : roles.has(key) ? '同公司同职位' : '新记录';
        ids.add(record.id);
        roles.add(key);
-       return { record, kind };
+       return { record, kind, changed };
      });
      const newCount = preview.filter(row => row.kind === '新记录').length;
      const d = dialog('导入预览');
      d.insertAdjacentHTML('beforeend', `<p>共 ${preview.length} 条，${newCount} 条新记录。重复和冲突默认跳过。</p>
-       <div class="tracker-import-preview">${preview.map(({record,kind}) =>
-         `<p><strong>${kind}</strong> ${esc(record.company)} · ${esc(record.position)}</p>`).join('')}</div>
+       <div class="tracker-import-preview">${preview.map(({record,kind,changed}) =>
+         `<p><strong>${kind}</strong> ${esc(record.company)} · ${esc(record.position)}${changed.length ? ' · '+changed.map(key => esc(key)+'（'+esc(existing.get(record.id)[key] ?? '空')+' → '+esc(csvFields.get(record).get(key) || '空')+'）').join('、') : ''}</p>`).join('')}</div>
        <label><input type="checkbox" data-replace> 使用文件中的记录更新同 ID 冲突</label>
+       <label><input type="checkbox" data-clear> 同时清空文件中明确留空的字段（缺列始终保留）</label>
        <label><input type="checkbox" data-keep> 将同公司同职位的其他记录作为独立申请保留</label>
        <footer><button data-cancel>取消</button><button data-confirm>确认导入</button></footer><p role="alert"></p>`);
      d.querySelector('[data-cancel]').onclick = () => d.close();
@@ -392,8 +435,9 @@ async function mount(root, route = '#tracker'){
              for (const entry of record.history) {
                if (!history.some(item => snapshot(item) === snapshot(entry))) history.push(entry);
              }
-             if (stageLabel(old) !== stageLabel(record)) history.push({at:new Date().toISOString(),from:stageLabel(old),to:stageLabel(record)});
-             existing.set(record.id, {...old, ...record, history});
+             const next = importPatch(old,record,d.querySelector('[data-clear]').checked);
+             if (stageLabel(old) !== stageLabel(next)) history.push({at:new Date().toISOString(),from:stageLabel(old),to:stageLabel(next)});
+             existing.set(record.id, {...next, history});
            }
          }
          await persist([...existing.values()]);
