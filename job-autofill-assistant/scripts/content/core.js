@@ -378,10 +378,12 @@ function salaryLabelWithUnit(input, label) {
   if (!/薪|工资|待遇|salary/i.test(label)) return label;
   const wrapper = input.closest?.('.ant-input-group-wrapper,.el-input-group,.form-group,.ant-form-item,.el-form-item');
   const suffix = wrapper?.querySelector('.ant-input-group-addon,.ant-input-suffix,.el-input-group__append,.input-group-text,[data-unit]');
-  const parts = [input.placeholder, input.getAttribute('data-unit')];
+  const parts = [input.placeholder, input.getAttribute('data-unit'), input.getAttribute('aria-label'),
+    input.closest('fieldset')?.querySelector(':scope > legend')?.textContent];
   if (suffix && wrapper.querySelectorAll('input:not([type=hidden])').length === 1) parts.push(suffix.getAttribute('data-unit') || suffix.textContent);
   const hints = parts.map(t => String(t || '').normalize('NFKC').trim())
-    .filter(t => t && t.length <= 24 && /^(?:单位[：:]?\s*)?(?:(?:人民币|美元|港币|港元|欧元|cny|rmb|usd|hkd|eur|元|万元|千元|[万千k])\s*)+(?:\s*\/\s*[月年])?$/i.test(t));
+    .filter(t => t && t.length <= 80 && (/上限|下限|最高|最低|薪(?:酬|资)?范围|月薪范围|年薪范围|税前|税后|\b(?:min(?:imum)?|max(?:imum)?|range|thousands?|millions?|billions?|hundreds?)\b/i.test(t) ||
+      /^(?:单位[：:]?\s*)?(?:(?:人民币|美元|港币|港元|欧元|cny|rmb|usd|hkd|eur|元|万元|千元|[万千k])\s*)+(?:\s*\/\s*[月年])?$/i.test(t)));
   return label + [...new Set(hints)].filter(t => !label.includes(t)).map(t => '（' + t + '）').join('');
 }
 

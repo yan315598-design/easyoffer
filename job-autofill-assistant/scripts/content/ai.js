@@ -7,10 +7,10 @@
 
 'use strict';
 // Release the caller even when a provider takes a long time to acknowledge cancellation.
-function askAi(prompt, systemPrompt, maxTokens, signal) {
+function askAi(prompt, systemPrompt, maxTokens, signal, purpose, profileId, aiRevision) {
   throwIfFillCancelled(signal);
   const requestId = globalThis.crypto?.randomUUID?.() || (String(Date.now()) + '-' + Math.random());
-  const request = { action:'aiGenerate', requestId, prompt, systemPrompt, maxTokens:maxTokens || 2000 };
+  const request = { action:'aiGenerate', requestId, purpose, profileId, aiRevision, prompt, systemPrompt, maxTokens:maxTokens || 2000 };
   if (!signal) return runtimeSend(request, 90000);
   return new Promise((resolve, reject) => {
     const abort = () => {
@@ -74,7 +74,7 @@ async function aiSmartFill(profile, settings, options) {
   const task = opts.task || null;
   const signal = opts.signal || task?.controller.signal || null;
   const result = { count: 0 };
-  if (!profile || !settings?.aiEnabled || !settings?.aiApiKey || settings.aiSmartFill === false) return result;
+  if (!profile || !settings?.aiEnabled || !(settings?.aiConfigured ?? Boolean(settings?.aiApiKey)) || settings.aiSmartFill === false) return result;
 
   let fields = collectSmartFillFields();
   for (const ref of fields) attachSmartFillSourceContext(ref, profile);
@@ -97,7 +97,7 @@ async function aiSmartFill(profile, settings, options) {
     const userPrompt = JSON.stringify(batches[i].map(ref => aiMappingPayload(ref, clean)));
     let aiRes = null;
     try {
-      aiRes = await askAi(userPrompt, smartFillSystemPrompt(), 3000, signal);
+      aiRes = await askAi(userPrompt, smartFillSystemPrompt(), 3000, signal, 'field_match', profile.id, settings.aiRevision);
     } catch (err) {
       if (err?.name === 'AbortError') throw err;
       if (typeof appLog !== 'undefined') appLog.error('content', 'ai.smart_fill_error', `第 ${i + 1} 批 AI 调用异常`, err?.message || String(err));
@@ -163,14 +163,13 @@ async function aiStepByStepFill(profile) {
     const fastFillRes = await fillForm(profile, { task, signal: task.controller.signal, mode: 'full' });
     const writes = new Map();
     const verifiedAI = async () => {
-      if (writes.size) await sleep(420);
-      await waitForFillCheckpoint(task);
+      const retained = new Set((await settleFillWrites([...writes].map(([input,write]) => ({input,...write})), task)).map(w => w.input));
       let count = fastFillRes.filledCount;
       const rows = fastFillRes.results;
       for (const [input, write] of writes) {
         const row = rows.find(item => item.element === input) || fillResultEntry(input, null, 'needs_review', '');
         if (!rows.includes(row)) rows.push(row);
-        const kept = verifyFieldWrite(input, write.value);
+        const kept = retained.has(input);
         row.status = kept && !write.draft ? 'filled' : 'needs_review';
         row.reason = kept ? (write.draft ? 'ai_draft_review' : '') : 'value_reset';
         if (row.status === 'filled') count++;
@@ -186,7 +185,7 @@ async function aiStepByStepFill(profile) {
     const settingsRes = await runtimeSend({ action: 'getSettings' }, 8000);
     const settings = settingsRes?.settings || {};
 
-    if (!settings.aiEnabled || !settings.aiApiKey) {
+    if (!settings.aiEnabled || !(settings.aiConfigured ?? Boolean(settings.aiApiKey))) {
       hideAiProgress();
       showNotification(`⚡ 基础字段已填充 ${fastFillRes.filledCount} 项。如需 AI 解答开放题，请在插件配置中填入 API Key`, 'warning');
       return { ...fastFillRes, aiConfigured: false };
@@ -195,7 +194,8 @@ async function aiStepByStepFill(profile) {
     // AI 智能补填：用 AI 匹配本地字典识别不了、但资料中有明确值的标准字段
     let smartFillCount = 0;
     if (settings.aiSmartFill !== false) {
-      const smartFillRes = await aiSmartFill(profile, settings, { task, signal: task.controller.signal, onWrite:(el,value) => writes.set(el,{value}) });
+      const smartFillRes = await aiSmartFill(profile, settings, { task, signal: task.controller.signal,
+        onWrite:(el,value,ref) => writes.set(el,{value,owner:ref?.owner,widget:ref?.kind === 'widget-select'}) });
       smartFillCount = smartFillRes.count;
     }
 
@@ -222,7 +222,7 @@ async function aiStepByStepFill(profile) {
 
     showAiProgress(`准备解答 ${candidates.length} 道开放题…`);
 
-    const posName = detectPositionName(profile);
+    const posName = detectPositionName(null, {allowProfileFallback:false});
     const compName = detectCompanyName();
     const clean = aiTextFilter(profile);
     let aiFilledCount = 0;
@@ -347,7 +347,8 @@ async function aiStepByStepFill(profile) {
 6. 输出要简洁专业，符合技术岗位招聘的表达习惯`;
 
       try {
-        const aiRes = await askAi(userPrompt, systemPrompt, 2000, task.controller.signal);
+        const aiRes = await askAi(userPrompt, systemPrompt, 2000, task.controller.signal, 'open_question', profile.id, settings.aiRevision);
+        await waitForFillCheckpoint(task);
         throwIfFillCancelled(task.controller.signal);
         if (aiRes && aiRes.success && aiRes.text) {
           const answer = aiRes.text.trim().replace(/^```[\s\S]*?\n|```$/g, '').trim();
@@ -358,10 +359,10 @@ async function aiStepByStepFill(profile) {
           }
           if (answer) {
             const qualityCheck = checkAnswerQuality(answer, fieldRef.fieldType, labelText);
-            const writeResult = await writeAndVerifyAiAnswer(fieldRef, answer, task.controller.signal);
+            const writeResult = await writeAndVerifyAiAnswer(fieldRef, answer, task.controller.signal, task);
             if (writeResult.success) {
               aiFilledCount++;
-              writes.set(writeResult.field,{value:writeResult.value,draft:true});
+              writes.set(writeResult.field,{value:writeResult.value,draft:true,owner:snapshotFieldOwner(writeResult.field)});
               writeResult.field.classList.add('job-autofill-ai-filled');
               if (typeof appLog !== 'undefined') {
                 const logLevel = qualityCheck.isGood ? 'success' : 'warn';

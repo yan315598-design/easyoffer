@@ -354,7 +354,7 @@ const Sidebar = (() => {
     const sourceRevision = catalogRevision;
     try {
       if (!selected || !samePage(origin, await getActiveTab()) || selected !== target) return;
-      const message = { url: origin.url, targetId: selected.id };
+      const message = {url: origin.url, targetId:selected.id, profileId:currentProfile?.id};
       const preview = await sendTabMessage(origin.id, { ...message, action: 'sidePanelPreviewEntry', section: group.section, entry: group.entry }, 5000);
       if (preview?.error) throw new Error(preview.error);
       if (!preview?.token || selected !== target || !samePage(origin, tab)) return;
@@ -407,9 +407,14 @@ const Sidebar = (() => {
       const active = await getActiveTab();
       if (!samePage(sourceTab, active) || selected !== target || !selected) throw new Error('目标已切换，请重新点击要填写的字段。');
       const result = await sendTabMessage(active.id, {
-        action: 'sidePanelFillField', url: active.url, targetId: selected.id, value: item.val
+        action: 'sidePanelFillField', url: active.url, targetId: selected.id, value: item.val, profileId:currentProfile?.id
       }, 8000);
-      if (!samePage(sourceTab, tab) || selected.id !== target?.id) return;
+      if (!samePage(sourceTab, tab)) return;
+      if (!target && ['target-invalid','target-removed'].includes(result?.reason)) {
+        notice.textContent = '网页字段或所属记录已变化，没有填入。请重新点选目标。';
+        return;
+      }
+      if (selected.id !== target?.id) return;
       notice.textContent = result?.filled ? `已将「${item.label}」填入「${result.label}」。`
         : result?.reason === 'task-running' ? '请等当前填入任务结束，再补填这个字段。'
         : result?.reason === 'needs-full-date' ? '这个字段需要完整日期。请在「我的简历」补上具体日后重试。'
@@ -466,7 +471,7 @@ const Sidebar = (() => {
       if (reason === 'no_profile_value') return 'source';
       return 'unknown';
     };
-    diagnostic = {version: 1, hostname: new URL(origin.url).hostname,
+    diagnostic = {version: 1, build: chrome.runtime.getManifest?.()?.version_name || chrome.runtime.getManifest?.()?.version || 'development', hostname: new URL(origin.url).hostname,
       durationMs: Number.isFinite(result.durationMs) ? result.durationMs : null,
       filled: result.filledCount || 0, kept: result.skippedCount || 0, pending: rows.length,
       fields: rows.map(row => ({kind: safeKinds.includes(row.kind) ? row.kind : 'unknown',
@@ -492,7 +497,7 @@ const Sidebar = (() => {
       const actions = makeElement('div', '', 'issue-actions');
       if (row.locatable) for (const [op, title] of [['locate', '定位'], ['quick', '资料速查'], ['retry', '重试此项']]) {
         if (op === 'retry' && !row.retryable) continue;
-        if (op === 'quick' && row.reason === 'manual_confirmation_required') continue;
+        if (op === 'quick' && ['manual_confirmation_required','required_attachment_missing'].includes(row.reason)) continue;
         const button = makeButton(title, async () => {
           if (taskRunning || !samePage(origin, await getActiveTab())) return;
           button.disabled = true;
@@ -800,7 +805,9 @@ const Sidebar = (() => {
         if (!result?.success) showTaskFeedback('warning', result?.error || '这轮填写已失效。');
         else {
           clearResult();
-          const kept = result.kept ? `，另有 ${result.kept} 个字段已改动或移除` : '';
+          const changed = result.changed ?? result.kept;
+          const kept = (changed ? `，${changed} 个字段已改动或移除` : '') +
+            (result.rejected ? `，网页未保留 ${result.rejected} 个恢复值` : '');
           showTaskFeedback('info', `已恢复 ${result.restored} 个文本字段${kept}。下拉、日期和新增条目请自行核对。`);
         }
       } catch (error) {
@@ -834,7 +841,9 @@ const Sidebar = (() => {
       const theme = current.settings?.uiTheme;
       if (theme && theme !== previous?.settings?.uiTheme) applyTheme(theme);
       const active = data => data?.profiles?.find(p => p.id === data.activeProfileId);
-      if (JSON.stringify(active(current)) === JSON.stringify(active(previous))) return;
+      const directory = data => data?.profiles?.map(p => [p.id, p.name]);
+      if (JSON.stringify(directory(current)) === JSON.stringify(directory(previous)) &&
+          JSON.stringify(active(current)) === JSON.stringify(active(previous))) return;
       void loadProfiles().then(updateStatus);
     });
     drawCatalog();

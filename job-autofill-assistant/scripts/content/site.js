@@ -1249,19 +1249,31 @@ async function fillMokaSelect(el, value, options) {
   const signal = opts.signal || null;
   const openTimeoutMs = typeof opts.openTimeoutMs === 'number' ? opts.openTimeoutMs : 1800;
   const session = beginWidgetDropdownSession();
+  const previous = el.value;
+  let typed = false, committed = false;
   el.scrollIntoView({ block: 'center' });
   el.click();
-  const findOption = () => [...wrap.querySelectorAll('[class*="sd-Select-menu-"] [class*="sd-Menu-container-"]')]
-    .filter(option => isElementTrulyVisible(option) && !/disabled/i.test(option.className))
-    .find(option => optionTextEquals(option.querySelector('[class*="sd-Menu-content-item-"]')?.firstElementChild?.textContent || option.textContent, value));
+  const match = () => {
+    if (!session.isCurrent()) return null;
+    const candidates = [...wrap.querySelectorAll('[class*="sd-Select-menu-"] [class*="sd-Menu-container-"]')]
+      .filter(option => !option.querySelector('[class*="sd-Menu-container-"]') && isElementTrulyVisible(option) &&
+        !option.closest('[aria-disabled=true],[disabled]') && !/disabled/i.test(option.className));
+    const matches = candidates.filter(option => optionTextEquals(option.textContent, value) ||
+      optionTextEquals(option.querySelector('[class*="sd-Menu-content-item-"]')?.firstElementChild?.textContent || '', value));
+    return matches.length > 1 ? {reason: 'dropdown_ambiguous'} : matches.length ? {option: matches[0]} : null;
+  };
   try {
-    let option = await waitFor(() => (session.isCurrent() ? (findOption() || null) : null), { timeoutMs: 350, pollMs: 40, signal });
-    if (!option && !el.readOnly) {
+    let hit = await waitFor(match, {timeoutMs: 350, pollMs: 40, signal, task: opts.task});
+    if (!hit && !el.readOnly) {
+      typed = true;
       nativeSet(el, HTMLInputElement.prototype, value);
       dispatchInputEvents(el, value);
-      option = await waitFor(() => (session.isCurrent() ? (findOption() || null) : null), { timeoutMs: openTimeoutMs, pollMs: 60, signal });
+      hit = await waitFor(match, {timeoutMs: openTimeoutMs, pollMs: 60, signal, task: opts.task});
     }
-    if (option) (option.querySelector('[class*="sd-Menu-container-"]') || option).click();
+    const current = hit && match();
+    if (current?.reason) return writeFailure(el, current.reason);
+    const option = current?.option;
+    if (option) option.click();
     else document.body.click();
     el.blur();
     // 选中回读有界等待：组件回填显示值可能是异步的
@@ -1269,13 +1281,21 @@ async function fillMokaSelect(el, value, options) {
       const selected = wrap.querySelector('[class*="sd-Input-display-value-"]')?.textContent || '';
       return optionTextEquals(selected, value) ? true : null;
     }, { timeoutMs: 800, pollMs: 40, signal }));
+    committed = success;
     if (success) el.removeAttribute('data-job-autofill-manual');
     else el.setAttribute('data-job-autofill-manual', getClosestLabelText(el) || el.placeholder || '下拉框');
     return success;
-  } catch {
+  } catch (error) {
+    if (error?.name === 'AbortError') throw error;
     return false;
   } finally {
-    if (session.isCurrent()) dismissOpenDropdownPanels();
+    if (session.isCurrent()) {
+      if (typed && !committed && el.isConnected && el.value === String(value)) {
+        nativeSet(el, HTMLInputElement.prototype, previous);
+        dispatchInputEvents(el, previous);
+      }
+      dismissOpenDropdownPanels();
+    }
   }
 }
 
@@ -1336,15 +1356,60 @@ async function fillMokaDates(profile, options) {
     }
   }
   for (const [key, items] of mokaExperienceGroups(profile)) {
-    const rows = document.querySelectorAll(`[data-nav-id="block-${key}"] > [class*="apply-fields-"]`);
-    for (let i = 0; i < Math.min(rows.length, items.length); i++) {
-      await fillDateControls(rows[i], [items[i].startDate, items[i].endDate]);
+    const block = document.querySelector(`[data-nav-id="block-${key}"]`);
+    if (!block || !items.length) continue;
+    const kind = {educationInfo: 'edu', practiceInfo: 'work', projectInfo: 'project'}[key];
+    const [section, anchor, identity] = REPEAT_KINDS[kind];
+    const module = {root: block, section, anchor, identity, kind, label: ''};
+    const rows = [...block.querySelectorAll(':scope > [class*="apply-fields-"]')].map(root => ({
+      root, fields: formRepeatFields(root).map(input => ({input,
+        key: input.closest('.month-range-select') ? null : repeatFieldKey(section, detectField(input)?.fieldType)}))
+    }));
+    const {assignments} = matchRepeatRows(module, rows, items);
+    for (const row of rows) {
+      const item = assignments.get(row);
+      if (item) await fillDateControls(row.root, [item.startDate, item.endDate]);
+      else for (const field of row.root.querySelectorAll('.month-range-select input[type="text"]')) {
+        recordUnresolvedDate(field, options, 'record_ambiguous');
+      }
     }
   }
   const graduation = [...document.querySelectorAll('[class*="apply-field-"]')]
     .find(e => e.querySelector('[class^="title-"]')?.textContent.trim() === '毕业时间');
   if (graduation) await fillDateControls(graduation, [profile.basicInfo?.graduationDate]);
   return count;
+}
+
+function recordUnresolvedDate(el, options, reason) {
+  if (!options?.results || fieldHasValue(el)) return;
+  const row = options.results.find(item => item.element === el);
+  if (row) Object.assign(row, {status: 'needs_review', reason});
+  else options.results.push(fillResultEntry(el, null, 'needs_review', reason));
+}
+
+// Read the caption next to a year/month pair without mixing in the neighbouring pair's label or options.
+function yearMonthEndpoint(el, scope) {
+  const endpoint = text => {
+    const starts = /入学|入职|开始|起始|起聘|start|enroll|admission|\bfrom\b/i.test(text);
+    const ends = /毕业|离职|结束|终止|截止|end\b|end(?:date|year|month)|graduat|\buntil\b|\bto\b/i.test(text);
+    return starts && ends ? 'ambiguous' : starts ? 'startDate' : ends ? 'endDate' : '';
+  };
+  const own = [el.getAttribute('aria-label'), el.getAttribute('placeholder'), el.getAttribute('name'),
+    ...(el.labels || [])].map(t => typeof t === 'string' ? t : [...(t?.childNodes || [])]
+      .filter(n => n.nodeType === 3).map(n => n.textContent).join(' ')).join(' ');
+  const ownEnd = endpoint(own);
+  if (ownEnd) return ownEnd;
+  for (let host = el.parentElement; host; host = host.parentElement) {
+    const controls = host.querySelectorAll('select, input:not([type=hidden]), [role="combobox"]');
+    if (controls.length > 2) break;
+    const cap = [...host.childNodes].filter(n => n.nodeType === 3 || n.nodeType === 1 &&
+      !n.matches('input,select,[role=combobox]') && !n.querySelector('input,select,[role=combobox]'))
+      .map(n => n.textContent).join(' ');
+    const side = endpoint(cap + ' ' + (host.getAttribute('aria-label') || ''));
+    if (side) return side;
+    if (host === scope) break;
+  }
+  return '';
 }
 
 async function fillYearMonthWidgets(profile, options) {
@@ -1361,64 +1426,49 @@ async function fillYearMonthWidgets(profile, options) {
   const edu = profile.education || [];
   const work = profile.workExperience || [];
   const proj = profile.projects || [];
-  const counters = { edu: 0, work: 0, project: 0 };
+  const modules = repeatModules();
+  const rowCache = new Map();
+  const groups = new Map();
   let filled = 0;
-  let i = 0;
-
-  while (i < controls.length) {
+  for (const el of controls) {
     await waitForFillCheckpoint(options?.task);
-    const el = controls[i];
     const kind = nearestSectionKind(el);
-    if (!['edu','work','project','birth'].includes(kind)) { i++; continue; }
-    let source = null;
+    if (!['edu','work','project','birth'].includes(kind)) continue;
     if (kind === 'birth') {
-      source = parseYearMonth(profile.basicInfo?.birthDate);
+      const source = parseYearMonth(profile.basicInfo?.birthDate);
       if (isYearControl(el) && source.year) {
         if (!fieldHasValue(el) && await safeFillField(el, source.year, options)) filled++;
       } else if (isMonthControl(el) && source.month) {
         if (!fieldHasValue(el) && await safeFillField(el, source.month, options)) filled++;
       }
-      i++;
       continue;
     }
-
-    const list = kind === 'work' ? work : kind === 'project' ? proj : edu;
-    const idx = counters[kind] || 0;
-    let item = list.length === 1 ? list[0] : null;
-    if (!item && list.length > 1) {
-      const module = repeatModules().find(mod => mod.root.contains(el));
-      const row = module && repeatRows(module).rows.find(r => r.root.contains(el));
-      if (row) {
-        const matches = repeatIdentityMatches(module, row, list);
-        if (matches.length === 1) item = matches[0];
-      }
+    const module = modules.find(m => m.kind === kind && m.root.contains(el));
+    const list = module ? repeatProfileEntries(module, profile) : kind === 'work' ? work : kind === 'project' ? proj : edu;
+    if (module && !rowCache.has(module)) {
+      const rows = repeatRows(module).rows;
+      rowCache.set(module, {rows, assignments: matchRepeatRows(module, rows, list).assignments});
     }
-    if (!item) {
-      i++;
-      continue;
-    }
-    const start = parseYearMonth(item.startDate);
-    const end = parseYearMonth(item.endDate);
-
-    const group = [el];
-    const elTop = el.getBoundingClientRect().top;
-    while (i + group.length < controls.length) {
-      const next = controls[i + group.length];
-      if (nearestSectionKind(next) !== nearestSectionKind(el)) break;
-      if (Math.abs(next.getBoundingClientRect().top - elTop) > 28) break;
-      group.push(next);
-      if (group.length >= 4) break;
-    }
-
-    const seq = group.length >= 4
-      ? [start.year, start.month, end.year, end.month]
-      : [start.year, start.month];
-    for (let g = 0; g < group.length && g < seq.length; g++) {
+    const row = rowCache.get(module)?.rows.find(r => r.root.contains(el));
+    const scope = row?.root || el.closest(REPEAT_ROW) || module?.root || el.closest('fieldset,section,form');
+    const hasIdentity = row && repeatRowIdentity(module, row).length;
+    const item = row ? (hasIdentity || list.length === 1) && rowCache.get(module).assignments.get(row)
+      : list.length === 1 ? list[0] : null;
+    if (!scope || !item) { recordUnresolvedDate(el, options, 'record_ambiguous'); continue; }
+    if (!groups.has(scope)) groups.set(scope, []);
+    groups.get(scope).push({el, item, side: yearMonthEndpoint(el, scope), part: isYearControl(el) ? 'year' : 'month'});
+  }
+  for (const group of groups.values()) {
+    const sequence = ['startDate', 'startDate', 'endDate', 'endDate'];
+    const obviousRange = group.length === 4 && group.every(({side, part, item}, n) =>
+      item === group[0].item && part === (n % 2 ? 'month' : 'year') && (!side || side === sequence[n]));
+    for (const [i, {el, side, part, item}] of group.entries()) {
       await waitForFillCheckpoint(options?.task);
-      if (seq[g] && !fieldHasValue(group[g]) && await safeFillField(group[g], seq[g], options)) filled++;
+      const key = side || (obviousRange && sequence[i]);
+      if (!key || key === 'ambiguous') { recordUnresolvedDate(el, options, 'unrecognized_field'); continue; }
+      const value = parseYearMonth(item[key])[part];
+      if (value && !fieldHasValue(el) && await safeFillField(el, value, options)) filled++;
     }
-    counters[kind] = idx + 1;
-    i += group.length;
   }
 
   return filled;
@@ -2133,6 +2183,13 @@ async function fillExtendedFields(profile, options) {
 
 var attachmentSelections = globalThis.__EASYOFFER_ATTACHMENT_SELECTIONS__ ||= new WeakMap();
 
+function isResumeParser(input, container, label) {
+  const description = (input.getAttribute('aria-describedby') || '').split(/\s+/)
+    .map(id => id && input.getRootNode().getElementById?.(id)?.textContent).filter(Boolean).join(' ');
+  const purpose = [label, input.name, input.id, input.title, description, container.innerText].join(' ');
+  return /(?:解析|导入|提取)(?:本地|现有|上传的)?简历|简历.{0,8}(?:解析|导入|提取)|自动(?:解析|填充|填写)|(?:parse|import|extract)[-_\s]*(?:your\s+)?(?:resume|cv)|(?:resume|cv)[-_\s]*(?:pars|import|extract)/i.test(purpose);
+}
+
 function attachmentSlot(input) {
   const field = input.closest('.form-item--phoenix, .ant-form-item, .el-form-item, .form-group');
   const phoenix = !!field?.matches('.form-item--phoenix');
@@ -2153,12 +2210,7 @@ function attachmentSlot(input) {
   const container = (field?.querySelectorAll('input[type="file"]').length === 1 && field) || uploader || input.closest('label') ||
     (input.parentElement?.matches('div, span, section') && input.parentElement.querySelectorAll('input[type="file"]').length === 1
       ? input.parentElement : input);
-  if (kind === 'resume') {
-    const description = (input.getAttribute('aria-describedby') || '').split(/\s+/)
-      .map(id => id && document.getElementById(id)?.textContent).filter(Boolean).join(' ');
-    const purpose = [label, input.name, input.id, input.title, description, container.innerText].join(' ');
-    if (/(?:解析|导入|提取)(?:本地|现有|上传的)?简历|简历.{0,8}(?:解析|导入|提取)|自动(?:解析|填充|填写)|(?:parse|import|extract)[-_\s]*(?:your\s+)?(?:resume|cv)|(?:resume|cv)[-_\s]*(?:pars|import|extract)/i.test(purpose)) return null;
-  }
+  if (kind === 'resume' && isResumeParser(input, container, label)) return null;
   return { input, field, container, label, kind };
 }
 
@@ -2166,6 +2218,37 @@ function attachmentAlreadyPresent({ input, container }) {
   return input.files?.length > 0 || !!input.value || Boolean(input.dataset.capybaraFileSelected) ||
     /重新上传|重新选择文件|替换文件|上传中|正在上传|上传成功/.test(container.innerText || '') ||
     Boolean(container.querySelector('.ant-upload-list-item, .el-upload-list__item, [data-file-name]:not([data-file-name=""])'));
+}
+
+// Required attachments may have no matching résumé asset. Inspect them even in
+// incremental mode, without requesting a file from storage or firing page events.
+function requiredAttachment(input) {
+  const field = input.closest('.form-item--phoenix,.ant-form-item,.el-form-item,.form-group');
+  const uniqueField = field?.querySelectorAll('input[type=file]').length === 1 ? field : null;
+  return input.required || input.getAttribute('aria-required') === 'true' ||
+    input.labels && [...input.labels].some(label => label.matches('.ant-form-item-required,.is-required')) ||
+    uniqueField && (uniqueField.matches('.is-required,[aria-required=true]') || uniqueField.querySelector('label.ant-form-item-required,.form-item__required'));
+}
+
+function attachmentFocusAnchor(input) {
+  if (!input?.matches?.('input[type=file]')) return null;
+  if (isElementTrulyVisible(input)) return input;
+  const shell = input.closest('.file-uploader__wrapper,.ant-upload-wrapper,.el-upload,.form-item--phoenix,.ant-form-item,.el-form-item,.form-group');
+  return [...(input.labels || []), shell?.querySelectorAll('input[type=file]').length === 1 ? shell : null]
+    .find(el => el && isElementTrulyVisible(el)) || null;
+}
+
+function scanMissingRequiredAttachments(results, root = document) {
+  for (const input of root.querySelectorAll('input[type=file]')) {
+    if (input.matches(':disabled') || input.closest('[aria-disabled=true],[inert],[id^="job-autofill-"]') || !requiredAttachment(input)) continue;
+    const slot = attachmentSlot(input);
+    const container = slot?.container || input.closest('label,.ant-upload-wrapper,.el-upload') || input;
+    if (!attachmentFocusAnchor(input)) continue;
+    const label = slot?.label || getClosestLabelText(input) || '附件';
+    if (isResumeParser(input, container, label) || results.some(row => row.element === input && row.status === 'needs_review')) continue;
+    if (attachmentAlreadyPresent({input, container})) continue;
+    results.push({element: input, fieldType: slot?.kind || 'attachment', label, status: 'needs_review', reason: 'required_attachment_missing'});
+  }
 }
 
 // A controlled uploader can replace or clear its native input immediately after
@@ -2176,6 +2259,7 @@ async function handleResumeUpload(profile, options = {}) {
   for (const input of document.querySelectorAll('input[type="file"]')) {
     await waitForFillCheckpoint(options.task);
     throwIfFillCancelled(options.signal);
+    if (requiredAttachment(input)) continue;
     const slot = attachmentSlot(input);
     if (!slot) continue;
     const { kind, label, field, container } = slot;

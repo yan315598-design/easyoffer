@@ -53,7 +53,7 @@ function recordFillTextWrite(input, previous, written) {
       input.closest('[role="combobox"], .ant-select, .ant-picker, .el-select, .el-cascader, .el-date-editor, .phoenix-select, .phoenix-search, .tec-select, [id^="job-autofill-"]')) return;
   const existing = history.get(input);
   if (existing && existing.written === previous) existing.written = written;
-  else history.set(input, { previous, written, background: input.style.backgroundColor, outline: input.style.outline });
+  else history.set(input, { previous, written, proof: snapshotFieldOwner(input), background: input.style.backgroundColor, outline: input.style.outline });
 }
 
 function restoreLegacyBeisenTextHighlights(batch) {
@@ -69,23 +69,46 @@ function restoreLegacyBeisenTextHighlights(batch) {
   }
 }
 
-function undoFillText(taskId) {
+// Re-read committed values after delayed framework validation. A row costs one wait.
+function fillWriteRetained(w) {
+  const input = w.resolve ? w.resolve() : w.input;
+  return input?.isConnected && (!w.owner || matchesFieldOwner(input, w.owner)) && (!w.valid || w.valid()) &&
+    (w.verify ? w.verify() : verifyFieldWrite(input, w.value, w.widget));
+}
+
+async function settleFillWrites(writes, task, readyAt = Date.now() + 450) {
+  if (!writes.length) return [];
+  const remaining = readyAt - Date.now();
+  if (remaining > 0) await sleep(remaining);
+  await waitForFillCheckpoint(task);
+  return writes.filter(fillWriteRetained);
+}
+
+async function undoFillText(taskId) {
   const batch = lastFillUndo;
   if (activeFillTask?.running || !batch || batch.id !== taskId || batch.url !== location.href) {
     return { success: false, error: '这轮填写已失效，请核对当前网页。' };
   }
   lastFillUndo = null;
-  let restored = 0;
-  for (const [input, entry] of batch.entries) {
-    if (!input.isConnected || input.disabled || input.readOnly || input.value !== entry.written) continue;
-    nativeSet(input, input.tagName === 'TEXTAREA' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype, entry.previous);
-    dispatchInputEvents(input, entry.previous, entry.written);
-    if (input.value !== entry.previous) continue;
-    if (input.style.backgroundColor === 'rgb(232, 245, 233)') input.style.backgroundColor = entry.background;
-    if (input.style.outline.includes('rgb(76, 175, 80)')) input.style.outline = entry.outline;
-    restored++;
-  }
-  return { success: true, restored, kept: batch.entries.size - restored };
+  const writes = [];
+  const restoredIdentities = new Map();
+  const task = startActiveFillTask('undo', 'incremental');
+  if (!task) return { success:false, error:'请先结束正在进行的填写。' };
+  try {
+    for (const [input, entry] of [...batch.entries].reverse()) {
+      const valid = () => location.href === batch.url && (!entry.proof || matchesFieldOwner(input, entry.proof, restoredIdentities));
+      if (!input.isConnected || input.disabled || input.readOnly || input.value !== entry.written || !valid()) continue;
+      nativeSet(input, input.tagName === 'TEXTAREA' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype, entry.previous);
+      restoredIdentities.set(input, entry.previous);
+      dispatchInputEvents(input, entry.previous, entry.written);
+      writes.push({input, verify: () => input.value === entry.previous, valid});
+      if (input.style.backgroundColor === 'rgb(232, 245, 233)') input.style.backgroundColor = entry.background;
+      if (input.style.outline.includes('rgb(76, 175, 80)')) input.style.outline = entry.outline;
+    }
+    const restored = (await settleFillWrites(writes, task)).length;
+    return {success:true, restored, kept:batch.entries.size - restored,
+      changed:batch.entries.size - writes.length, rejected:writes.length - restored};
+  } finally { finishActiveFillTask(task); }
 }
 
 function syncFillTaskControls() {
@@ -94,6 +117,7 @@ function syncFillTaskControls() {
 }
 
 function startActiveFillTask(kind, mode) {
+  if(typeof watchProfileChanges==='function') watchProfileChanges();
   if (activeFillTask?.running) return null;
   const task = {
     id: globalThis.crypto?.randomUUID?.() || String(Date.now()) + Math.random(),
@@ -252,6 +276,7 @@ async function fillForm(profile, options) {
   }
   activeFillTask = task;
   const signal = task.controller.signal;
+  task.profileId = profile.id;
   const incremental = mode === 'incremental';
   const fillStartedAt = Date.now();
   let changes;
@@ -264,6 +289,10 @@ async function fillForm(profile, options) {
   let siteResult;
   const processedRanges = new WeakSet();
   const recheckFields = new Map();
+  const fieldOwners = new WeakMap();
+  const rememberOwner = input => {
+    if (input && !fieldOwners.has(input)) fieldOwners.set(input, snapshotFieldOwner(input));
+  };
   const home = familyResidence(profile.basicInfo);
   const languageEntries = profileLanguageEntries(profile);
   const languageScores = profileLanguageScores(profile, languageEntries);
@@ -315,9 +344,10 @@ async function fillForm(profile, options) {
 
   // 2. 扫描所有可填充的网申输入框
   changes = observeFillChanges();
-  const dependent = new Set(), inaccessible = new Set();
+  const dependent = new Set(), inaccessible = new Set(), roots = new Set([document]);
   let lastSelectionAt = 0;
   const fields = discoverFillFields(document, root => {
+    roots.add(root);
     changes.watch(root);
     for (const el of root.querySelectorAll('select:disabled,[role=combobox]:disabled,input[aria-haspopup=listbox]:disabled')) {
       if (isElementTrulyVisible(el)) dependent.add(el);
@@ -424,9 +454,11 @@ async function fillForm(profile, options) {
           // Preserve the original write across a rerender only with a unique stable identity.
           const previous = input.id && results.filter(row => row.status === 'filled' && row.element &&
             !row.element.isConnected && row.element.id === input.id && originalRoots.get(row.element) === input.getRootNode() &&
+            (!fieldOwners.has(row.element) || matchesFieldOwner(input, fieldOwners.get(row.element))) &&
             (row.targetLabel || row.label) === (getClosestLabelText(input) || input.placeholder || input.name));
           if (previous?.length === 1 && !input.closest('.form-item--phoenix') &&
               input.getRootNode().querySelectorAll('#' + CSS.escape(input.id)).length === 1) {
+            if (fieldOwners.has(previous[0].element)) fieldOwners.set(input, fieldOwners.get(previous[0].element));
             previous[0].element = input;
             recheckFields.set(input, Date.now() + 100);
             fresh.delete(input);
@@ -477,6 +509,7 @@ async function fillForm(profile, options) {
           fields.forEach(field => attemptedFields.add(field));
           const values = [binding.entry.startDate, binding.entry.endDate];
           const hasValue = fields.some(fieldHasValue);
+          fields.forEach(rememberOwner);
           const written = !hasValue && await fillAntDateRange(fields, values, { ...opts, signal, task });
           for (const [index, endpoint] of endpoints.entries()) {
             const kept = hasValue && fieldHasValue(endpoint.input);
@@ -1134,6 +1167,7 @@ async function fillForm(profile, options) {
         if (typeof publishSidePanelTask === 'function') publishSidePanelTask();
         signal.addEventListener('abort', abortField, { once: true });
         try {
+          rememberOwner(input);
           const outcome = await withTimeout(
             fillField(input, valueToFill, {
               signal: fieldController.signal,
@@ -1231,6 +1265,11 @@ async function fillForm(profile, options) {
     }
   }
 
+  for (const root of roots) {
+    if (root === document || root.host?.isConnected || root.defaultView?.frameElement?.contentDocument === root)
+      scanMissingRequiredAttachments(results, root);
+  }
+
   // Other Phoenix edits rerender the whole form. Enter the number after those edits
   // have finished and verify that the composite editor has accepted it.
   for (const record of pendingDocumentNumbers) {
@@ -1266,9 +1305,12 @@ async function fillForm(profile, options) {
     }
     results.push(row);
   }
-  if (recheckFields.size) {
-    const remaining = Math.max(...recheckFields.values()) - Date.now();
-    if (remaining > 0) await sleep(remaining);
+  const ordinaryWrites = results.filter(row => !beisenResultProofs.has(row) && row.status === 'filled' &&
+    row.element && row.value != null).map(row => ({row,input:row.element,value:row.value,owner:fieldOwners.get(row.element)}));
+  const deadline = Math.max(0, ...recheckFields.values());
+  const retained = new Set((await settleFillWrites(ordinaryWrites, task, deadline || Date.now() + 450)).map(w => w.row));
+  if (!ordinaryWrites.length && deadline > Date.now()) {
+    await sleep(deadline - Date.now());
     await waitForFillCheckpoint(task);
   }
   const beisenCache = {};
@@ -1305,7 +1347,7 @@ async function fillForm(profile, options) {
       }
       continue;
     }
-    if (row.status !== 'filled' || !recheckFields.has(row.element) || verifyFieldWrite(row.element, row.value)) continue;
+    if (row.status !== 'filled' || !row.element || row.value == null || retained.has(row)) continue;
     row.status = 'needs_review';
     row.reason = row.element.getAttribute('data-easyoffer-write-reason') || 'value_reset';
     if (!isBeisenPlainText(row.element)) {
@@ -1399,12 +1441,6 @@ var  KNOWN_COMPANIES = [
   { match: /abchina/i, name: '农业银行' },
   { match: /pingan/i, name: '中国平安' }
 ];
-
-function currentJobId() {
-  const hash = location.hash || '';
-  const m = hash.match(/job\/([a-z0-9-]+)/i);
-  return (m && m[1]) || '';
-}
 
 function cleanPositionName(text) {
   if (!text) return '';
@@ -1550,10 +1586,15 @@ function saveJobMeta(meta) {
     const newComp = (meta.company && meta.company !== '未知企业') ? meta.company.trim() : (prev.company || '未知企业');
     if (!newPos && (!newComp || newComp === '未知企业')) return;
 
-    const jobId = currentJobId() || location.pathname;
+    const jobId = jobMetaScope();
     const merged = { company: newComp, position: newPos, jobId, savedAt: Date.now() };
     sessionStorage.setItem('capybaraJobMeta', JSON.stringify(merged));
   } catch {}
+}
+
+function jobMetaScope() {
+  // Opaque query/hash routes may identify a different posting even on the same path.
+  return JSON.stringify([location.origin, location.pathname, location.search, location.hash]);
 }
 
 function loadJobMeta() {
@@ -1561,7 +1602,7 @@ function loadJobMeta() {
     const raw = sessionStorage.getItem('capybaraJobMeta');
     if (!raw) return null;
     const meta = JSON.parse(raw);
-    return meta && (meta.position || meta.company) ? meta : null;
+    return meta?.jobId === jobMetaScope() && (meta.position || meta.company) ? meta : null;
   } catch {
     return null;
   }

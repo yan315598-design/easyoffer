@@ -14,6 +14,7 @@ var FILL_REASON_TEXT = Object.freeze({ value_reset: '网页清空或改写了刚
   option_list_unavailable: '网页未显示可选列表', option_not_found: '列表中未找到对应选项',
   option_not_committed: '网页未接受选中的选项', selection_unconfirmed: '网页未确认选择',
   ambiguous_owner: '无法确认资料属于哪位联系人', unresolved_owner: '无法确认资料属于哪位联系人',
+  required_attachment_missing: '缺少必填附件，请在网页选择文件',
   ambiguous_date: '无法确认日期所属经历',
   beisen_text_unconfirmed: '网页没有确认这项文本，请在页面核对',
   control_replaced: '网页重建了此字段，请核对当前值',

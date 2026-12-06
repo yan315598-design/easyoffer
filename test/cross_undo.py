@@ -32,7 +32,11 @@ def audit(repo):
             page.goto('https://app.example.test/'+slug)
             for s in styles: page.add_style_tag(path=ext/s)
             for s in scripts: page.add_script_tag(path=ext/s)
-            page.wait_for_function("contentMainState.initDone && currentActiveProfile")
+            page.wait_for_function("contentMainState.initDone")
+            # This fixture invokes the same task API as an explicit sidebar action.
+            # Merely opening an ordinary document must not preload the user's résumé.
+            page.evaluate("""async()=>{currentActiveProfile=(await runtimeSend(
+                {action:'getActiveProfile',forFilling:true},3000)).profile;}""")
         sample='<form><label>姓名<input id="who"></label><label>邮箱<input id="email" type="email"></label></form>'
         def run_undo(scenario):
             open_page('undo-'+scenario,sample)
@@ -46,12 +50,32 @@ def audit(repo):
             value=page.locator('#who').input_value()
             other=page.locator('#email').input_value()
             if scenario=='manual':
-                ok=value=='本人更新' and other=='' and resp['restored']==1 and resp['kept']==1
+                ok=value=='本人更新' and other=='' and resp['restored']==1 and resp['changed']==1 and resp['rejected']==0
             elif scenario=='deferred':
-                ok=resp['restored']==(int(value=='')+int(other==''))
+                ok=resp['restored']==(int(value=='')+int(other=='')) and resp['changed']==0 and resp['rejected']==1
             else: ok=value==other=='' and resp['restored']==2
             record('undo '+scenario,ok,[resp,value,other])
         for scenario in ('stable','manual','deferred'):run_undo(scenario)
+
+        def check_late_result(manual):
+            open_page('late-panel-'+str(manual),sample)
+            page.evaluate("""()=>{contentMainState.sidePanelPorts.add({postMessage(){}});
+                startSidePanelFill({requestId:'audit-late',url:location.href,profile:currentActiveProfile,mode:'incremental'});}""")
+            page.wait_for_function("contentMainState.panelRun?.completion && !activeFillTask")
+            if manual:
+                page.locator('#who').fill('用户更新')
+            else:
+                page.locator('#who').evaluate("el=>el.value=''")
+            page.wait_for_timeout(1500)
+            seen=page.evaluate("""()=>({value:who.value,email:email.value, result:contentMainState.panelRun.completion})""")
+            result=seen['result']
+            ok=(seen['value']=='用户更新' and result['filledCount']==2) if manual else (
+                seen['value']=='' and result['filledCount']==1 and result['reviewCount']==1 and
+                any(item['reason']=='value_reset' for item in result['results']))
+            record('late result preserves manual edit' if manual else 'late framework rollback updates panel',
+                ok and seen['email']=='lin@example.test',[seen['value'],result['filledCount'],result['reviewCount']])
+        check_late_result(False)
+        check_late_result(True)
 
         cards='<form><section><h2>项目经历</h2>'+''.join(
             '<article id="row'+ix+'"><strong>'+ix+'项目</strong><label>担任角色<input name="role" id="role'+ix+'"></label></article>'
@@ -67,6 +91,7 @@ def audit(repo):
             page.wait_for_function("regionFillState?.phase==='panel' && regionFillState.refs.length===1")
             initial=page.evaluate("regionFillState.refs.map(ref=>ref.el.id)")
             if case=='deleted':page.locator('#rowA').evaluate('row=>row.remove()')
+            if case=='moved':page.locator('#rowA').evaluate("row=>row.style.marginTop='180px'")
             if case=='late-reset':
                 page.locator('#roleA').evaluate("el=>el.addEventListener('input',()=>setTimeout(()=>el.value='',350))")
             # Same category and confirmation handlers as the dock UI.
@@ -79,9 +104,9 @@ def audit(repo):
                 done:document.querySelector('#job-autofill-notification')?.textContent})""")
             stamp='选区填入完成：1/1'
             summary=obs.get('done') or ''
-            ok = (obs['a']=='甲项目经理' and obs['b']=='' and stamp in summary) if case=='stable' else (obs['b']=='') if case=='deleted' else (obs['a']=='' and summary!='' and stamp not in summary)
+            ok = (obs['a']=='甲项目经理' and obs['b']=='' and stamp in summary) if case=='stable' else (obs['b']=='') if case=='deleted' else (obs['a']==obs['b']=='' and summary!='' and stamp not in summary)
             record('selected region '+case,ok,[initial,obs['a'],obs['b'],summary.split('选区填入完成：')[-1][:80]])
-        for case in ('stable','deleted','late-reset'):try_region(case)
+        for case in ('stable','deleted','moved','late-reset'):try_region(case)
 
         def quick_click(kind, fast, connected):
             open_page('quick-'+kind+str(fast),'<label>姓名<input id="who"></label><label>邮箱'+('<textarea id="other"></textarea>' if kind=='textarea' else '<input id="other" type="email">')+'</label>')

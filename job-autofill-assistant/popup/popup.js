@@ -334,14 +334,16 @@ function updatePageStatusFromOutcome(outcome) {
 // 数据加载
 // ============================================================================
 
+let profileLoadSequence = 0;
 async function loadProfiles() {
+  const sequence = ++profileLoadSequence;
   return new Promise((resolve) => {
     chrome.runtime.sendMessage({ action: 'getAllProfiles' }, (response) => {
       if (chrome.runtime.lastError) {
         resolve();
         return;
       }
-      if (response && response.success) {
+      if (response?.success && sequence === profileLoadSequence) {
         allProfiles = response.profiles || [];
         activeProfileId = response.activeProfileId;
 
@@ -364,7 +366,7 @@ async function loadProfiles() {
           }
         }
 
-        currentProfile = allProfiles.find(p => p.id === activeProfileId) || allProfiles[0] || null;
+        currentProfile = allProfiles.find(p => p.id === activeProfileId) || null;
         renderCustomDropdown();
       }
       resolve();
@@ -402,7 +404,7 @@ function renderCustomDropdown() {
       e.stopPropagation();
       closeCustomDropdown();
       document.getElementById('profileDropdownBtn').focus();
-      if (profile.id !== currentProfile.id) {
+      if (profile.id !== currentProfile?.id) {
         await switchProfile(profile.id);
         updateStatus();
       }
@@ -487,6 +489,8 @@ function bindEvents() {
         return;
       }
       const oldName = currentProfile.name || '默认资料';
+      const profileId = currentProfile.id;
+      const previousName = currentProfile.name;
       const newName = await showModalPrompt({
         title: '重命名简历资料',
         subtitle: '修改此份简历的名称，便于在投递不同岗位时快速识别',
@@ -501,11 +505,16 @@ function bindEvents() {
         return;
       }
       if (trimmed === oldName) return;
+      if (currentProfile?.id !== profileId) {
+        showToast('当前简历已切换，请重新打开重命名。', 'warning');
+        return;
+      }
 
       chrome.runtime.sendMessage({
         action: 'updateProfile',
-        profileId: activeProfileId,
-        updates: { name: trimmed }
+        profileId,
+        updates: { name: trimmed },
+        changes: [{path:['name'],before:previousName,value:trimmed}]
       }, async (response) => {
         if (chrome.runtime.lastError) {
           showToast('通信错误：' + chrome.runtime.lastError.message, 'error');
@@ -608,21 +617,11 @@ function bindEvents() {
 // ============================================================================
 
 async function switchProfile(profileId) {
-  return new Promise((resolve) => {
-    chrome.runtime.sendMessage({ action: 'setActiveProfile', profileId }, (response) => {
-      if (chrome.runtime.lastError) {
-        resolve();
-        return;
-      }
-      if (response && response.success) {
-        activeProfileId = profileId;
-        currentProfile = allProfiles.find(p => p.id === profileId);
-        renderCustomDropdown();
-        showToast('已切换资料', 'success');
-      }
-      resolve();
-    });
-  });
+  const result = await new Promise(resolve => chrome.runtime.sendMessage({action:'setActiveProfile', profileId},
+    response => resolve(chrome.runtime.lastError ? null : response)));
+  await loadProfiles();
+  if (result?.success && currentProfile?.id === profileId) showToast('已切换资料', 'success');
+  else showToast('简历已变化，请重新选择。', 'warning');
 }
 
 /**
@@ -630,8 +629,8 @@ async function switchProfile(profileId) {
  * 按钮在 finally 中恢复；错误信息原样呈现给用户。
  */
 async function runFillTask({ btn, mode = 'full', loadingText, ai = false }) {
-  const profile = currentProfile;
-  if (!profile) {
+  const selectedId = currentProfile?.id;
+  if (!selectedId) {
     showTaskFeedback('warning', '请先在「配置资料与简历」中完善简历资料');
     return;
   }
@@ -640,6 +639,16 @@ async function runFillTask({ btn, mode = 'full', loadingText, ai = false }) {
   btn.disabled = true;
   try {
     tab = await getActiveTab();
+    if (!Sidebar.isCurrentPage(tab)) return;
+    const active = await new Promise(resolve => chrome.runtime.sendMessage({action:'getActiveProfile', forFilling:true},
+      response => resolve(chrome.runtime.lastError ? null : response)));
+    if (!active?.success || active.profile?.id !== selectedId || currentProfile?.id !== selectedId) {
+      await loadProfiles();
+      updateStatus();
+      showTaskFeedback('warning', '当前简历已发生变化，请确认简历后重试。');
+      return;
+    }
+    const profile = active.profile;
     if (!Sidebar.isCurrentPage(tab)) return;
     Sidebar.clearResult();
     showTaskFeedback('loading', loadingText);

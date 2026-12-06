@@ -361,6 +361,33 @@ function regionPanelCategories(profile) {
 
 // 收集框选区域内的可填字段：几何命中（相交面积 > 控件面积 50%）→ 复用现有安全过滤与枚举 →
 // 已有值控件跳过（本功能定位是补填空白块，跳过数记入日志）；返回与 resolveSmartFillField 兼容的字段引用
+function documentRegionRect(rect, input) {
+  if (!rect) return null;
+  let x = window.scrollX || 0, y = window.scrollY || 0;
+  for (let el=input?.parentElement; el && el !== document.body && el !== document.documentElement; el=el.parentElement) {
+    if (!el.scrollTop && !el.scrollLeft) continue;
+    // Inner scroll offsets are local CSS pixels; the drag rectangle uses viewport pixels.
+    const box = el.getBoundingClientRect();
+    x += (el.scrollLeft || 0) * (el.offsetWidth ? box.width / el.offsetWidth : 1);
+    y += (el.scrollTop || 0) * (el.offsetHeight ? box.height / el.offsetHeight : 1);
+  }
+  return {left:rect.left+x, right:rect.right+x, top:rect.top+y, bottom:rect.bottom+y};
+}
+
+function regionFieldScope(el, rect) {
+  const full = el.getBoundingClientRect(), visible = visibleRegionControlRect(el) || full;
+  return {region:true, owner:snapshotFieldOwner(el), bounds:documentRegionRect(rect,el), container:el.parentElement,
+    clipped:{left:visible.left-full.left, top:visible.top-full.top, right:visible.right-full.right, bottom:visible.bottom-full.bottom}};
+}
+
+function regionStillContains(ref, input) {
+  if (!ref?.bounds) return true;
+  if (ref.container !== input.parentElement) return false;
+  const rect = documentRegionRect(input.getBoundingClientRect(),input);
+  for (const key of ['left','top','right','bottom']) rect[key] += ref.clipped[key];
+  return regionControlOverlapRatio(rect, ref.bounds) > REGION_OVERLAP_RATIO;
+}
+
 function collectRegionFields(selRect) {
   const nameOrdinals = new Map();
   const collected = [];
@@ -391,6 +418,7 @@ function collectRegionFields(selRect) {
 
     const ref = {
       el,
+      ...regionFieldScope(el,selRect),
       signature: smartFillFieldSignature(el),
       id: el.id || '',
       name,
@@ -711,7 +739,7 @@ function showRegionEntryPanel() {
     const refs = state.refs;
     const skipped = state.skippedHasValue;
     exitRegionFillMode();
-    void runRegionFill(refs, skipped, category, entry).catch(error => {
+    void runRegionFill(refs, skipped, category, entry, state.profile).catch(error => {
       showNotification(error?.name === 'AbortError' ? '选区填入已取消' : '选区填入未能完成', 'warning');
     });
   });
@@ -732,8 +760,11 @@ async function regionFillApply(refs, skippedHasValue, category, entry, settings,
   const total = refs.length;
   let filled = 0;
   const fields = regionFieldizeEntry(category, entry);
+  const writes = new Map();
+  const onWrite = (input, value, ref) => writes.set(input, {input, value, widget:ref?.kind === 'widget-select',
+    valid:() => (!ref?.owner || matchesFieldOwner(input, ref.owner)) && regionStillContains(ref,input)});
   const doneRefs = new Set();
-  const aiConfigured = !!(settings && settings.aiEnabled && settings.aiApiKey);
+  const aiConfigured = !!(settings && settings.aiEnabled && (settings.aiConfigured ?? Boolean(settings.aiApiKey)));
   const aiReady = aiConfigured && settings.aiSmartFill !== false; // 与 AI 助填同一开关口径
 
   // —— 第一层：label 规则匹配 ——
@@ -772,7 +803,7 @@ async function regionFillApply(refs, skippedHasValue, category, entry, settings,
         : await fillField(live, check.value, { task, signal });
       if (written) {
         live.classList.add('job-autofill-ai-filled');
-        filled++;
+        onWrite(live, check.value, hit.ref);
         doneRefs.add(hit.ref);
         if (typeof appLog !== 'undefined') appLog.info('content', 'region.rule_fill', `规则匹配写入: ${hit.ref.label} ← ${hit.fieldLabel}`);
       } else if (typeof appLog !== 'undefined') {
@@ -791,7 +822,7 @@ async function regionFillApply(refs, skippedHasValue, category, entry, settings,
   if (remaining.length && aiReady) {
     showAiProgress(`选区填入：AI 匹配 ${remaining.length} 个字段…`);
     try {
-      const clean = aiTextFilter(currentActiveProfile || { [category]:entry });
+      const clean = aiTextFilter(options?.profile || currentActiveProfile || { [category]:entry });
       for (let i = 0; i < remaining.length; i += SMART_FILL_BATCH_SIZE) {
         await waitForFillCheckpoint(task);
         const batch = remaining.slice(i, i + SMART_FILL_BATCH_SIZE).filter(ref => {
@@ -802,7 +833,7 @@ async function regionFillApply(refs, skippedHasValue, category, entry, settings,
         const userPrompt = JSON.stringify(batch.map(ref => aiMappingPayload(ref, clean)));
         let aiRes = null;
         try {
-          aiRes = await askAi(userPrompt, regionFillSystemPrompt(), 3000, signal);
+          aiRes = await askAi(userPrompt, regionFillSystemPrompt(), 3000, signal, 'region_match', options?.profile?.id, settings.aiRevision);
         } catch (err) {
           if (err?.name === 'AbortError') throw err;
           if (typeof appLog !== 'undefined') appLog.error('content', 'region.ai_error', '选区填入 AI 调用异常', err?.message || String(err));
@@ -821,8 +852,7 @@ async function regionFillApply(refs, skippedHasValue, category, entry, settings,
           }
           continue;
         }
-        const applied = await applySmartFillAiItems(items, batch, refs, 'region.ai', { task, signal });
-        filled += applied.count;
+        const applied = await applySmartFillAiItems(items, batch, refs, 'region.ai', { task, signal, onWrite });
         if (typeof appLog !== 'undefined') {
           appLog.info('content', 'region.ai_fill', `选区 AI 匹配写入 ${applied.count} 项`, { labels: applied.labels });
         }
@@ -838,11 +868,15 @@ async function regionFillApply(refs, skippedHasValue, category, entry, settings,
   }
 
   throwIfFillCancelled(signal);
+  const retained = new Set(await settleFillWrites([...writes.values()], task));
+  for (const write of writes.values()) if (!retained.has(write)) write.input.classList.remove('job-autofill-ai-filled');
+  filled = retained.size;
   const unmatched = total - filled;
   let message = `选区填入完成：${filled}/${total}，跳过已有值 ${skippedHasValue} 个`;
   if (unmatched > 0) {
     const reason = !aiConfigured ? '未配置 AI 或规则未命中' : (aiReady ? '规则未命中' : '未启用 AI 智能匹配或规则未命中');
-    message += `；${unmatched} 个字段未能识别（${reason}）`;
+    if (writes.size > filled) message += `；${writes.size - filled} 个字段未保留，请核对网页`;
+    if (total > writes.size) message += `；${total - writes.size} 个字段未能识别（${reason}）`;
   }
   showNotification(message, filled > 0 ? 'success' : 'warning');
   if (typeof appLog !== 'undefined') {
@@ -853,7 +887,7 @@ async function regionFillApply(refs, skippedHasValue, category, entry, settings,
 
 // 面板「立即填入」入口：加执行锁 → 读取设置 → 执行选区填入引擎 → 异常兜底提示。
 // 锁必须在读取设置前置位（等待期间禁止重入与 AI 助填并发），最外层 finally 复位
-async function runRegionFill(refs, skippedHasValue, category, entry) {
+async function runRegionFill(refs, skippedHasValue, category, entry, profile = currentActiveProfile) {
   if (regionFillRunning) return; // 防重入兜底（面板关闭后理论上不会再触发）
   const task = startActiveFillTask('region', 'full');
   if (!task) {
@@ -861,6 +895,8 @@ async function runRegionFill(refs, skippedHasValue, category, entry) {
     return;
   }
   regionFillRunning = true;
+  task.profileId = profile?.id;
+  task.panelOwned = Boolean(contentMainState.sidePanelPorts?.size);
   try {
     if (typeof appLog !== 'undefined') appLog.info('content', 'region.fill_start', `开始选区填入：${refs.length} 个字段`, { category });
     let settings = {};
@@ -870,7 +906,7 @@ async function runRegionFill(refs, skippedHasValue, category, entry) {
     } catch { /* 设置读取失败时按未配置 AI 处理 */ }
       try {
         const result = await regionFillApply(refs, skippedHasValue, category, entry, settings, {
-          task, signal: task.controller.signal
+          task, signal: task.controller.signal, profile
         });
         if (result && typeof showYanyuTaskResult === 'function') {
           showYanyuTaskResult({

@@ -124,9 +124,8 @@ function yanyuApplyDockTheme(theme) {
 function yanyuSetDockVisible(visible, expand = true, persist = true) {
   yanyuDockState.visibilityTouched = true;
   const host = yanyuDockState.host;
-  if (!host) {
-    createFloatingButton();
-  }
+  if (!host && !visible) return false;
+  if (!host) createFloatingButton();
   const current = yanyuDockState.host;
   if (!current) return false;
   current.style.display = visible ? 'block' : 'none';
@@ -318,12 +317,12 @@ async function runYanyuDockFill(mode) {
 function refreshProfilesMenu() {
   const shadow = yanyuDockState.shadow;
   if (!shadow) return;
-  chrome.runtime.sendMessage({ action: 'getAllProfiles' }, (res) => {
+  chrome.runtime.sendMessage({ action: 'getProfileNames' }, (res) => {
     if (chrome.runtime.lastError || !res?.success) return;
     allProfilesCache = res.profiles || [];
     const active = allProfilesCache.find(p => p.id === res.activeProfileId) || allProfilesCache[0];
     if (active) {
-      currentActiveProfile = active;
+      // The menu only receives profile names and IDs.
       const name = shadow.querySelector('[data-yy-profile-name]');
       if (name) {
         name.textContent = active.name || '默认资料';
@@ -466,7 +465,7 @@ function createFloatingButton() {
       </div>
     </section>`;
   document.body.appendChild(host);
-
+  shadow.addEventListener('click',()=>watchProfileChanges(),{capture:true});
   createCopyDrawer(theme);
   createAiCopilotDrawer(theme);
   initYanyuDockDragging(host, shadow.querySelector('[data-yy-drag]'));
@@ -513,16 +512,23 @@ function createFloatingButton() {
     }
     syncYanyuTaskControls();
   });
-  shadow.querySelector('[data-yy-action="copy"]').addEventListener('click', () => {
+  shadow.querySelector('[data-yy-action="copy"]').addEventListener('click', async () => {
     const panel = document.getElementById('job-autofill-copy-panel');
     if (!panel) return;
     panel.style.display = panel.style.display === 'flex' ? 'none' : 'flex';
     updateFillTargetBar();
+    if (panel.style.display !== 'flex') return;
+    const r=await runtimeSend({action:'getActiveProfile',forFilling:true},8000).catch(()=>null);
+    if (panel.style.display !== 'flex') return;
+    currentActiveProfile=r?.profile || null;
     if (currentActiveProfile) renderCopyChips(currentActiveProfile, 'basic');
+    else showNotification('未能读取当前简历','warning');
   });
-  shadow.querySelector('[data-yy-action="copilot"]').addEventListener('click', () => {
+  shadow.querySelector('[data-yy-action="copilot"]').addEventListener('click', async () => {
     const panel = document.getElementById('job-autofill-ai-panel');
-    if (panel) panel.style.display = panel.style.display === 'flex' ? 'none' : 'flex';
+    if (!panel) return;
+    panel.style.display = panel.style.display === 'flex' ? 'none' : 'flex';
+    if (panel.style.display==='flex') currentActiveProfile=(await runtimeSend({action:'getActiveProfile',forFilling:true},8000).catch(()=>null))?.profile || null;
   });
   shadow.querySelector('[data-yy-action="scan"]').addEventListener('click', () => toggleFieldHighlights());
   shadow.querySelector('[data-yy-action="theme"]').addEventListener('click', () => {
@@ -535,7 +541,7 @@ function createFloatingButton() {
       .catch(error => showNotification(error.message, 'warning'));
   });
   shadow.querySelector('[data-yy-action="feedback"]').addEventListener('click', async () => {
-    const diagnostic = `易offer网申填写助手反馈\n版本：${chrome.runtime.getManifest().version}\n页面：${location.hostname}\n时间：${new Date().toISOString()}\n请描述问题（请勿粘贴身份证号、手机号、API Key 等隐私）：\n`;
+    const diagnostic = `易offer网申填写助手反馈\n版本：${chrome.runtime.getManifest().version_name || chrome.runtime.getManifest().version}\n页面：${location.hostname}\n时间：${new Date().toISOString()}\n请描述问题（请勿粘贴身份证号、手机号、API Key 等隐私）：\n`;
     try {
       await navigator.clipboard.writeText(diagnostic);
       showNotification('已复制脱敏反馈模板，请粘贴到你的反馈渠道并补充问题描述', 'success');
@@ -571,10 +577,9 @@ function createFloatingButton() {
     }
   });
   syncYanyuTaskControls();
-  refreshProfilesMenu();
-  chrome.runtime.sendMessage({ action: 'getSettings' }, response => {
+  chrome.runtime.sendMessage({ action: 'getUiTheme' }, response => {
     if (chrome.runtime.lastError) return;
-    const saved = response?.success ? response.settings?.uiTheme : '';
+    const saved = response?.success ? response.theme : '';
     applyFloatTheme(saved || theme);
   });
 }

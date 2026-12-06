@@ -89,6 +89,7 @@ function snapshotAiQuestionFields() {
 
     return {
       element: el,
+      owner: snapshotFieldOwner(el),
       id: el.id || '',
       name,
       nameOrdinal,
@@ -108,7 +109,8 @@ function snapshotAiQuestionFields() {
 
 function resolveAiQuestionField(ref) {
   const isUsable = el => {
-    if (!el || !el.isConnected || !isElementTrulyVisible(el) || !isOpenQuestionField(el) ||
+    if (!el || !el.isConnected || (ref.owner && !matchesFieldOwner(el,ref.owner)) ||
+        !isElementTrulyVisible(el) || !isOpenQuestionField(el) ||
         aiFieldSignature(el) !== ref.signature) return false;
     if (ref.sourceIdentity) {
       const {kind, primary, secondary} = ref.sourceIdentity;
@@ -117,10 +119,10 @@ function resolveAiQuestionField(ref) {
     }
     return true;
   };
-  if (isUsable(ref.element)) return ref.element;
+  if (ref.element?.isConnected) return isUsable(ref.element) ? ref.element : null;
   const fields = listAiQuestionFields(false).filter(isUsable);
-  if (ref.id) return fields.find(el => el.id === ref.id) || null;
-  const named = ref.name ? fields.filter(el => el.getAttribute('name') === ref.name) : fields;
+  const named = ref.id ? fields.filter(el => el.id === ref.id)
+    : ref.name ? fields.filter(el => el.getAttribute('name') === ref.name) : [];
   return named.length === 1 ? named[0] : null;
 }
 
@@ -198,8 +200,9 @@ function resolveStructuredResumeContext(profile, ref, liveField) {
   };
 }
 
-async function writeAndVerifyAiAnswer(ref, answer, signal) {
+async function writeAndVerifyAiAnswer(ref, answer, signal, task) {
   for (let attempt = 0; attempt < 2; attempt++) {
+    await waitForFillCheckpoint(task);
     throwIfFillCancelled(signal);
     const liveField = resolveAiQuestionField(ref);
     if (!liveField) return { success: false, reason: '字段已被页面重建且无法重新定位' };
@@ -208,16 +211,18 @@ async function writeAndVerifyAiAnswer(ref, answer, signal) {
     }
 
     const box = writableBox(liveField) || liveField;
-    const ok = await fillField(box, answer, {signal});
+    const ok = await fillField(box, answer, {signal, task});
     if (ok) {
       try { box.blur(); } catch {}
     }
-    await sleep(400);
-
-    const currentField = resolveAiQuestionField(ref);
-    const currentBox = writableBox(currentField) || currentField;
-    const writtenValue = readFieldValue(currentBox);
-    if (ok && currentBox && writtenValue && verifyFieldWrite(currentBox, answer)) return { success: true, field: currentBox, value: writtenValue };
+    if (ok) {
+      let currentBox;
+      const retained = await settleFillWrites([{resolve:() => {
+        const field = resolveAiQuestionField(ref);
+        return currentBox = writableBox(field) || field;
+      },value:answer}], task);
+      if (retained.length) return {success:true, field:currentBox, value:readFieldValue(currentBox)};
+    }
   }
 
   return { success: false, reason: '页面更新后字段值未保留' };
@@ -432,6 +437,7 @@ function collectSmartFillFields() {
 
     const ref = {
       el,
+      owner: snapshotFieldOwner(el),
       signature: smartFillFieldSignature(el),
       id: el.id || '',
       name,
@@ -570,6 +576,8 @@ function smartFillFieldSignature(el) {
 function resolveSmartFillField(ref) {
   const accept = (el) => {
     if (!isEligibleSmartFillControl(el)) return null;
+    if (ref.region && !regionStillContains(ref,el)) return null;
+    if (ref.owner && !matchesFieldOwner(el, ref.owner)) return null;
     if (el.tagName !== ref.tagName) return null;
     if (smartFillFieldSignature(el) !== ref.signature) return null;
     if (fieldHasValue(el)) return null;
@@ -579,24 +587,18 @@ function resolveSmartFillField(ref) {
   };
 
   // 优先绑定收集时的原节点：仍在文档中且签名一致才直接用
-  if (ref.el) {
-    const original = accept(ref.el);
-    if (original) return original;
-  }
+  if (ref.el?.isConnected) return accept(ref.el);
 
   if (ref.id) {
-    const byId = accept(document.getElementById(ref.id));
-    if (byId) return byId;
+    const root = ref.owner?.owner?.getRootNode?.() || document;
+    if (globalThis.CSS?.escape && root.querySelectorAll('#' + CSS.escape(ref.id)).length > 1) return null;
+    return accept(root.getElementById(ref.id));
   }
-
-  const fields = listSmartFillFields();
-  if (ref.name) {
-    const named = fields.filter((el) => el.tagName === ref.tagName && el.getAttribute('name') === ref.name);
-    const byName = accept(named[ref.nameOrdinal]);
-    if (byName) return byName;
-  }
-
-  return accept(fields[ref.position]);
+  if (ref.region || !ref.name) return null;
+  const candidates = listSmartFillFields().filter(el => el.tagName === ref.tagName &&
+    el.getAttribute('name') === ref.name && smartFillFieldSignature(el) === ref.signature &&
+    (!ref.owner || matchesFieldOwner(el, ref.owner)));
+  return candidates.length === 1 ? accept(candidates[0]) : null;
 }
 
 var SMART_FILL_SECTION_SOURCES = {
@@ -877,7 +879,10 @@ async function fillSmartFillCascadeGroup(ref, values, allRefs, logTag, options) 
       }
       break;
     }
+    await waitForFillCheckpoint(opts.task);
+    if (resolveSmartFillField(groupRefs[level]) !== levelLive) break;
     const levelOk = await fillSelectWidget(levelLive, values[level], {
+      task: opts.task,
       signal,
       openTimeoutMs: opts.openTimeoutMs || 2200
     });
@@ -887,7 +892,7 @@ async function fillSmartFillCascadeGroup(ref, values, allRefs, logTag, options) 
       }
       break;
     }
-    opts.onWrite?.(levelLive, values[level]);
+    opts.onWrite?.(levelLive, values[level], groupRefs[level]);
     levelLive.classList.add('job-autofill-ai-filled');
     doneLevels++;
   }
@@ -939,7 +944,7 @@ async function applySmartFillAiItems(items, batchRefs, allRefs, logTag, options)
                 ? await fillSelectWidget(live, check.value, opts)
                 : await fillField(live, check.value, opts);
               if (written) {
-                opts.onWrite?.(live, check.value);
+                opts.onWrite?.(live, check.value, ref);
                 live.classList.add('job-autofill-ai-filled');
                 count++;
                 labels.push(ref.label);

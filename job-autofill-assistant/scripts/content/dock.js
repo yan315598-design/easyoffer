@@ -322,9 +322,10 @@ function setFillTargetFromElement(el) {
   const target = resolveFillTarget(el);
   if (!target) return false;
   if (lastFillTarget?.el === target.el && lastFillTarget.kind === target.kind &&
-      lastFillTarget.label === target.label && lastFillTarget.url === location.href) return true;
+      lastFillTarget.label === target.label && matchesFieldOwner(el, lastFillTarget.proof)) return true;
   target.id = globalThis.crypto?.randomUUID?.() || `${Date.now()}-${Math.random()}`;
   target.url = location.href;
+  target.proof = snapshotFieldOwner(target.el);
   lastFillTarget = target;
   updateFillTargetBar();
   if (typeof publishSidePanelTarget === 'function') publishSidePanelTarget();
@@ -351,17 +352,45 @@ function updateFillTargetBar() {
   }
 }
 
-// label 是否显著漂移（互不包含的不同非空文本；"未命名字段"占位不算身份）：
-// 页面改写字段身份（如换绑 aria-label/关联 label）时目标失效仅复制
+// Only ignore presentation differences. Removing an owner prefix changes who will be filled.
 function fillTargetLabelDrifted(oldLabel, newLabel) {
-  const a = String(oldLabel || '').trim();
-  const b = String(newLabel || '').trim();
-  if (!a || !b || a === b || a === '未命名字段' || b === '未命名字段') return false;
-  return !a.includes(b) && !b.includes(a);
+  const canonical = text => String(text || '').normalize('NFKC').toLowerCase()
+    .replace(/\s|[*＊:：]/g, '').replace(/\(必填\)$|\(required\)$/i, '');
+  return canonical(oldLabel) !== canonical(newLabel);
+}
+
+function fieldOwnerElement(input) {
+  return input.closest?.('[data-record-id],[data-row-key],tr,article,.record-row,.experience-row') ||
+    input.closest?.('section,fieldset,form') || input.parentElement;
+}
+
+function snapshotFieldOwner(input) {
+  const row = input.closest?.('[data-record-id],[data-row-key],tr,article,.record-row,.experience-row');
+  const owner = fieldOwnerElement(input);
+  const identity = row ? [...row.querySelectorAll('input,select,textarea')].filter(el =>
+    el !== input && /^(项目名称|单位名称|公司名称|学校名称|家庭成员姓名|成员姓名)$/.test(getClosestLabelText(el)))
+    .map(el => [el, repeatControlValue(el)]).filter(([,value]) => value) : [];
+  return {url:location.href, label:fillTargetLabelOf(input), type:input.type, id:input.id,
+    name:input.getAttribute('name'), owner, rowKey: owner?.getAttribute?.('data-record-id') ?? owner?.getAttribute?.('data-row-key'), identity};
+}
+
+function matchesFieldOwner(input, proof, restoredIdentities) {
+  if (!proof || !input?.isConnected || proof.url !== location.href || input.type !== proof.type ||
+      input.id !== proof.id || input.getAttribute('name') !== proof.name ||
+      fillTargetLabelDrifted(proof.label, fillTargetLabelOf(input))) return false;
+  const owner = fieldOwnerElement(input);
+  for (let doc = input.ownerDocument; doc && doc !== document;) {
+    const frame = doc.defaultView?.frameElement;
+    if (!frame?.isConnected || frame.contentDocument !== doc) return false;
+    doc = frame.ownerDocument;
+  }
+  return owner === proof.owner && (owner?.getAttribute?.('data-record-id') ?? owner?.getAttribute?.('data-row-key')) === proof.rowKey &&
+    proof.identity.every(([el,value]) => el.isConnected && owner.contains(el) &&
+      (repeatControlValue(el) === value || (restoredIdentities?.has(el) && el.value === restoredIdentities.get(el))));
 }
 
 // 把资料条目的值写入当前填入目标；目标失效或写入失败如实返回，绝不抛错
-async function fillTargetWithCopyValue(text) {
+async function fillTargetWithCopyValue(text, task) {
   const value = String(text ?? '');
   if (!value.trim()) return { filled: false, reason: 'empty-value' };
   if (!lastFillTarget) return { filled: false, reason: 'no-target' };
@@ -374,15 +403,19 @@ async function fillTargetWithCopyValue(text) {
   // 或 label 身份显著漂移；此时宁可清目标仅复制
   const previous = lastFillTarget;
   const recheck = resolveFillTarget(previous.el);
-  if (!recheck || recheck.kind !== previous.kind || fillTargetLabelDrifted(previous.label, recheck.label)) {
+  if (!recheck || recheck.kind !== previous.kind || !matchesFieldOwner(previous.el, previous.proof)) {
     lastFillTarget = null;
     updateFillTargetBar();
     return { filled: false, label: recheck?.label || previous.label, reason: 'target-invalid' };
   }
   lastFillTarget = { ...previous, ...recheck };
   try {
-    const written = await fillField(recheck.el, value, { forceWidget: recheck.kind === 'widget' });
-    if (written) return { filled: true, label: recheck.label };
+    const widget = recheck.kind === 'widget';
+    const written = await fillField(recheck.el, value, { forceWidget: widget, task, signal:task?.controller.signal });
+    if (written) {
+      const kept = await settleFillWrites([{input:recheck.el, value, widget, valid:() => matchesFieldOwner(recheck.el, previous.proof)}], task);
+      return kept.length ? {filled:true, label:recheck.label} : {filled:false, label:recheck.label, reason:'value_reset'};
+    }
     const needsDate = /^\d{4}-\d{2}$/.test(value) &&
       /请确认(?:具体|完整)日期/.test(recheck.el.getAttribute('data-job-autofill-manual') || '');
     return { filled: false, label: recheck.label, reason: needsDate ? 'needs-full-date' :
@@ -450,13 +483,22 @@ var fillTargetDocuments = globalThis.__EASYOFFER_TARGET_DOCUMENTS__ ||= new Weak
 function bindFillTargetEvents(doc) {
   if (fillTargetDocuments.has(doc)) return;
   fillTargetDocuments.add(doc);
+  let keyboardFocus = false;
+  (doc.defaultView || window).addEventListener('keydown', event => {
+    if (event.isTrusted && event.key === 'Tab') {
+      keyboardFocus = true;
+      setTimeout(() => { keyboardFocus = false; }, 0);
+    }
+  }, true);
   const track = event => {
     const connected = globalThis.__CAPYBARA_CONTENT_MAIN_STATE__?.sidePanelPorts?.size;
     let field = event.composedPath?.()[0] || event.target;
     if (connected && activeFillTask?.running) {
-      if (activeFillTask.kind !== 'quick-entry') return;
+      if (!['quick-field', 'quick-entry'].includes(activeFillTask.kind)) return;
       // Dropdown adapters may focus their own editor. Keep the target chosen by
       // the user, but allow another field to be selected while row writes settle.
+      if (event.type === 'focusin' && !keyboardFocus &&
+          field.closest?.('[role="listbox"],[role="option"],.ant-select-dropdown,.el-select-dropdown,.ant-picker-dropdown,.el-picker-panel')) return;
       const writing = activeFillTask.quickWriteTarget;
       const widget = writing?.closest?.(QUICK_FIELD_SHELL);
       if (event.type === 'focusin' && (field === writing || writing?.contains?.(field) || widget?.contains(field))) return;
@@ -716,7 +758,9 @@ function createAiCopilotDrawer(theme) {
   const detectedPos = detectPositionName(currentActiveProfile, { allowProfileFallback: false }) || '网申职位';
   if (posEl) posEl.textContent = detectedPos;
 
+  let answerRequest;
   panel.querySelector('#job-autofill-ai-close').addEventListener('click', () => {
+    answerRequest?.abort();
     panel.style.display = 'none';
     document.getElementById('job-autofill-btn-ai')?.classList.remove('active');
   });
@@ -741,7 +785,7 @@ function createAiCopilotDrawer(theme) {
   const resultBox = panel.querySelector('#job-autofill-ai-result-box');
   const resultText = panel.querySelector('#job-autofill-ai-text');
 
-  submitBtn.addEventListener('click', () => {
+  submitBtn.addEventListener('click', async () => {
     const prompt = panel.querySelector('#job-autofill-ai-prompt').value.trim();
     if (!prompt) {
       showNotification('请先输入或选择提示词', 'warning');
@@ -752,23 +796,17 @@ function createAiCopilotDrawer(theme) {
     submitBtn.innerHTML = '<span class="tool-icon">⏳</span><span>AI 正在深度思考生成中...</span>';
     resultBox.style.display = 'none';
 
-    const resumeBrief = JSON.stringify(aiDraftContext(currentActiveProfile || {},prompt));
-    const systemPrompt = `你是秋招求职顾问。根据简历回答，只输出正文，不要前缀。\n简历：${resumeBrief}`;
-
-    chrome.runtime.sendMessage({
-      action: 'aiGenerate',
-      prompt: aiTextFilter(currentActiveProfile || {})(prompt, 2000),
-      systemPrompt,
-      maxTokens: 2000
-    }, (res) => {
-      submitBtn.disabled = false;
-      submitBtn.innerHTML = '<span>✨ 结合简历智能生成</span>';
-
-      if (chrome.runtime.lastError) {
-        showNotification('通信失败：' + chrome.runtime.lastError.message, 'error');
-        return;
-      }
-
+    answerRequest?.abort();
+    const controller = answerRequest = new AbortController();
+    try {
+      const profile = currentActiveProfile || (await runtimeSend({action:'getActiveProfile'}))?.profile;
+      const settings = (await runtimeSend({action:'getSettings'}))?.settings;
+      if (!profile?.id || !settings?.aiEnabled) throw new Error('请先选择简历并启用 AI');
+      const resumeBrief = JSON.stringify(aiDraftContext(profile, prompt));
+      const systemPrompt = `你是秋招求职顾问。根据简历回答，只输出正文，不要前缀。\n简历：${resumeBrief}`;
+      const res = await askAi(aiTextFilter(profile)(prompt, 2000), systemPrompt, 2000, controller.signal,
+        'open_question', profile.id, settings.aiRevision);
+      if (!panel.isConnected || controller.signal.aborted || currentActiveProfile && currentActiveProfile.id !== profile.id) return;
       if (res && res.success && res.text) {
         resultBox.style.display = 'flex';
         resultText.textContent = res.text.trim();
@@ -776,7 +814,12 @@ function createAiCopilotDrawer(theme) {
       } else {
         showNotification(res?.error || res?.message || '生成失败，请检查 AI API 配置', 'error');
       }
-    });
+    } catch (error) {
+      if (!controller.signal.aborted) showNotification(error?.message || '生成失败', 'error');
+    } finally {
+      submitBtn.disabled = false;
+      submitBtn.innerHTML = '<span>✨ 结合简历智能生成</span>';
+    }
   });
 
   panel.querySelector('#job-autofill-ai-copy-btn').addEventListener('click', () => {
@@ -785,453 +828,5 @@ function createAiCopilotDrawer(theme) {
     navigator.clipboard.writeText(text).then(() => {
       showNotification('✅ AI 回答已复制到剪贴板', 'success');
     });
-  });
-}
-
-function createFloatingButton() {
-  if (document.getElementById('job-autofill-dock')) return;
-  if (!document.body) {
-    if (document.readyState === 'loading') {
-      document.addEventListener('DOMContentLoaded', createFloatingButton, { once: true });
-    }
-    return;
-  }
-  const theme = preferredTheme();
-
-  const dock = document.createElement('div');
-  dock.id = 'job-autofill-dock';
-  dock.setAttribute('data-theme', theme);
-
-  // 折叠迷你圆球
-  const miniBall = document.createElement('div');
-  miniBall.id = 'job-autofill-mini-ball';
-  miniBall.setAttribute('data-theme', theme);
-  miniBall.title = '易offer网申填写助手（点击展开）';
-  miniBall.innerHTML = `<img class="mini-ball-icon" src="${chrome.runtime.getURL('icons/icon48.png')}" alt="" width="28" height="28">`;
-
-  // 展开工具条
-  const toolbar = document.createElement('div');
-  toolbar.id = 'job-autofill-toolbar';
-  toolbar.setAttribute('data-theme', theme);
-  toolbar.innerHTML = `
-    <div class="job-autofill-drag-handle" title="按住可拖动悬浮窗">
-      <span class="job-autofill-brand" title="点击收起 (按住可拖动)">
-        <img class="brand-capy-icon" src="${chrome.runtime.getURL('icons/icon48.png')}" alt="" width="20" height="20">
-        <span class="brand-text">易offer</span>
-      </span>
-      <svg class="job-autofill-drag-dots" viewBox="0 0 24 24" width="8" height="12" fill="currentColor">
-        <circle cx="6" cy="4" r="1.8"/>
-        <circle cx="6" cy="12" r="1.8"/>
-        <circle cx="6" cy="20" r="1.8"/>
-        <circle cx="16" cy="4" r="1.8"/>
-        <circle cx="16" cy="12" r="1.8"/>
-        <circle cx="16" cy="20" r="1.8"/>
-      </svg>
-    </div>
-
-    <button type="button" id="job-autofill-btn-profile" class="job-autofill-tool-btn job-autofill-profile-capsule" title="点击切换当前简历配置">
-      <span class="tool-icon">${ICONS.profile}</span>
-      <span id="job-autofill-active-profile-name" class="job-autofill-profile-pill tool-text">默认资料</span>
-      <span class="profile-arrow">▾</span>
-    </button>
-
-    <div class="job-autofill-divider"></div>
-
-    <!-- 核心功能区 3 按钮 -->
-    <button type="button" id="job-autofill-btn-fill" class="job-autofill-tool-btn job-autofill-btn-fill" title="一键识别并填充当前网页表单（毫秒级快填）">
-      <span class="tool-icon btn-spin-icon">${ICONS.fill}</span>
-      <span class="tool-text">填充</span>
-    </button>
-
-    <button type="button" id="job-autofill-btn-ai-step" class="job-autofill-tool-btn job-autofill-btn-ai-fill" title="AI 逐步深度解析与智能填表 (自动攻克开放性主观问答题与复杂字段)">
-      <span class="tool-icon btn-spin-icon">${ICONS.ai}</span>
-      <span class="tool-text">AI助填</span>
-    </button>
-
-    <button type="button" id="job-autofill-btn-region" class="job-autofill-tool-btn job-autofill-btn-region" title="框选页面一段经历区域，定向填入资料条目 (补填空白块)">
-      <span class="tool-icon">${ICONS.region}</span>
-      <span class="tool-text">选区</span>
-    </button>
-
-
-    <button type="button" id="job-autofill-btn-copy" class="job-autofill-tool-btn job-autofill-btn-copy" title="打开快捷资料速查抽屉 (一键复制)">
-      <span class="tool-icon">${ICONS.copy}</span>
-      <span class="tool-text">速查</span>
-    </button>
-
-    <div class="job-autofill-divider"></div>
-
-    <!-- 沟通专区 -->
-    <button type="button" id="job-autofill-btn-ai" class="job-autofill-tool-btn" title="AI 求职 Copilot / HR 招呼语与对话生成">
-      <span class="tool-icon">${ICONS.chat}</span>
-      <span class="tool-text">招呼</span>
-    </button>
-
-    <div class="job-autofill-divider"></div>
-
-    <!-- 辅助工具区（平铺展开，不收起） -->
-    <button type="button" id="job-autofill-btn-scan" class="job-autofill-tool-btn job-autofill-btn-icon" title="高亮标记页面上已识别的表单项">
-      <span class="tool-icon">${ICONS.scan}</span>
-    </button>
-
-    <button type="button" id="job-autofill-btn-theme" class="job-autofill-tool-btn job-autofill-btn-icon" title="切换深色/浅色模式">
-      <span id="job-autofill-theme-icon" class="tool-icon">${theme === 'light' ? ICONS.sun : ICONS.moon}</span>
-    </button>
-
-    <button type="button" id="job-autofill-btn-collapse" class="job-autofill-tool-btn job-autofill-btn-icon" title="收起为迷你小圆点">
-      <span class="tool-icon">${ICONS.minus}</span>
-    </button>
-
-    <button type="button" id="job-autofill-btn-close" class="job-autofill-tool-btn job-autofill-btn-icon job-autofill-btn-close" title="完全关闭悬浮窗 (可在插件弹窗中随时恢复)">
-      <span class="tool-icon">${ICONS.close}</span>
-    </button>
-
-    <div id="job-autofill-profile-menu" data-theme="${theme}"></div>
-  `;
-
-  dock.appendChild(miniBall);
-  dock.appendChild(toolbar);
-  document.body.appendChild(dock);
-
-  // 初始化功能抽屉
-  createCopyDrawer(theme);
-  createAiCopilotDrawer(theme);
-
-  // 绑定拖拽
-  const dragCtl = initDockDragging(dock, miniBall, toolbar);
-
-  const collapseDock = () => {
-    toolbar.style.display = 'none';
-    miniBall.style.display = 'flex';
-    chrome.storage.local.set({ jobAutofillDockCollapsed: true });
-  };
-
-  const expandDock = () => {
-    miniBall.style.display = 'none';
-    toolbar.style.display = 'flex';
-    // 检查展开后是否溢出屏幕右/下边缘，自动修正位置
-    const rect = dock.getBoundingClientRect();
-    const dockW = toolbar.offsetWidth || 560;
-    const dockH = toolbar.offsetHeight || 42;
-    let left = rect.left;
-    let top = rect.top;
-    let adjusted = false;
-    if (left + dockW > window.innerWidth - 8) {
-      left = Math.max(8, window.innerWidth - dockW - 8);
-      adjusted = true;
-    }
-    if (top + dockH > window.innerHeight - 8) {
-      top = Math.max(8, window.innerHeight - dockH - 8);
-      adjusted = true;
-    }
-    if (adjusted) {
-      dock.style.left = `${left}px`;
-      dock.style.top = `${top}px`;
-      dock.style.right = 'auto';
-      dock.style.bottom = 'auto';
-      chrome.storage.local.set({
-        jobAutofillDockPos: { left: Math.round(left), top: Math.round(top) }
-      });
-    }
-    chrome.storage.local.set({ jobAutofillDockCollapsed: false, jobAutofillDockHidden: false });
-  };
-
-  // 点击迷你圆球展开
-  miniBall.addEventListener('click', () => {
-    if (dragCtl.wasDragging()) return;
-    expandDock();
-  });
-
-  // 迷你圆球右键快速关闭
-  miniBall.addEventListener('contextmenu', (e) => {
-    e.preventDefault();
-    dock.style.display = 'none';
-    chrome.storage.local.set({ jobAutofillDockHidden: true });
-    showNotification('💡 已关闭悬浮窗。在浏览器插件弹窗中可随时重新开启！', 'info');
-  });
-
-  // 收起为迷你圆球 (右侧缩小按钮)
-  toolbar.querySelector('#job-autofill-btn-collapse').addEventListener('click', (e) => {
-    e.stopPropagation();
-    collapseDock();
-  });
-
-  // 点击左侧卡皮巴拉/助手品牌收起
-  const brandEl = toolbar.querySelector('.job-autofill-brand');
-  if (brandEl) {
-    brandEl.addEventListener('click', (e) => {
-      if (dragCtl.wasDragging()) return;
-      e.stopPropagation();
-      collapseDock();
-    });
-  }
-
-  // 完全关闭悬浮窗
-  toolbar.querySelector('#job-autofill-btn-close').addEventListener('click', (e) => {
-    e.stopPropagation();
-    dock.style.display = 'none';
-    chrome.storage.local.set({ jobAutofillDockHidden: true });
-    showNotification('💡 已关闭悬浮窗。可在浏览器右上角插件弹窗中随时重新开启！', 'info');
-  });
-
-  // 1. 一键毫秒填充事件
-  const fillBtn = toolbar.querySelector('#job-autofill-btn-fill');
-  fillBtn.addEventListener('click', (e) => {
-    e.stopPropagation();
-    if (dragCtl.wasDragging()) return;
-    fillBtn.classList.add('is-busy');
-    const iconEl = fillBtn.querySelector('.tool-icon');
-    if (iconEl) iconEl.innerHTML = ICONS.spinner;
-
-    runtimeSend({ action: 'getActiveProfile' }, 8000).then((response) => {
-      if (response && response.success && response.profile) {
-        currentActiveProfile = response.profile;
-        return fillForm(response.profile).then((res) => {
-          if (res && res.isChat) {
-            showNotification('✅ 已将 HR 打招呼语自动填入沟通框，可核对发送！', 'success');
-          } else if (res?.manualFields?.length) {
-            showNotification(`已填充 ${res.filledCount} 个字段；${res.manualFields.length} 项需手动确认，请查看字段旁的提示`, 'warning');
-          } else if (res && res.filledCount > 0) {
-            showNotification(`✅ 已成功自动填充 ${res.filledCount} 个网申字段！`, 'success');
-          } else if (res?.isForm) {
-            showNotification('本轮没有新增填充；已填内容保持不变，缺少的资料请手动补充', 'info');
-          } else {
-            showNotification('💡 当前处于职位浏览/搜索页，未检测到网申表单。请点击职位「立即沟通」打开聊天框，或进入招聘详情网申页后再点击填充。', 'info');
-          }
-        });
-      }
-      showNotification(response?.error === 'timeout' ? '后台无响应，请再点一次填充' : '请先在插件配置资料', 'warning');
-    }).catch((error) => {
-      showNotification(error.message || '填充失败', 'error');
-    }).finally(() => {
-      fillBtn.classList.remove('is-busy');
-      const iconEl = fillBtn.querySelector('.tool-icon');
-      if (iconEl) iconEl.innerHTML = ICONS.fill;
-    });
-  });
-
-  // 1.2 AI 逐步深度填充事件
-  const aiStepBtn = toolbar.querySelector('#job-autofill-btn-ai-step');
-  if (aiStepBtn) {
-    aiStepBtn.addEventListener('click', (e) => {
-      e.stopPropagation();
-      if (dragCtl.wasDragging()) return;
-      if (aiFillRunning) {
-        showNotification('AI 助填正在进行中', 'info');
-        return;
-      }
-      aiStepBtn.classList.add('is-busy');
-      aiStepBtn.innerHTML = `<span class="tool-icon btn-spin-icon">${ICONS.spinner}</span><span class="tool-text">分析中</span>`;
-
-      runtimeSend({ action: 'getActiveProfile' }, 8000).then((response) => {
-        if (response && response.success && response.profile) {
-          currentActiveProfile = response.profile;
-          return aiStepByStepFill(response.profile);
-        }
-        showNotification(response?.error === 'timeout' ? '后台无响应，请再点一次 AI 助填' : '请先在插件配置资料', 'warning');
-      }).catch((err) => {
-        console.error('[易offer] AI助填执行异常:', err);
-        showNotification(err.message || 'AI 助填执行失败', 'error');
-      }).finally(() => {
-        aiStepBtn.classList.remove('is-busy');
-        aiStepBtn.innerHTML = `<span class="tool-icon">${ICONS.ai}</span><span class="tool-text">AI助填</span>`;
-      });
-    });
-  }
-
-  // 1.3 选区填入事件（框选经历区域 → 选条目 → 定向填入）
-  const regionBtn = toolbar.querySelector('#job-autofill-btn-region');
-  if (regionBtn) {
-    regionBtn.addEventListener('click', (e) => {
-      e.stopPropagation();
-      if (dragCtl.wasDragging()) return;
-      startRegionFillFlow();
-    });
-  }
-
-  // 2. 简历快速切换弹层
-  const profileBtn = toolbar.querySelector('#job-autofill-btn-profile');
-  const profileMenu = toolbar.querySelector('#job-autofill-profile-menu');
-  const profileLabel = toolbar.querySelector('#job-autofill-active-profile-name');
-
-  function refreshProfilesMenu() {
-    chrome.runtime.sendMessage({ action: 'getAllProfiles' }, (res) => {
-      if (chrome.runtime.lastError) return;
-      if (res && res.success) {
-        allProfilesCache = res.profiles || [];
-        const actId = res.activeProfileId;
-        const activeP = allProfilesCache.find(p => p.id === actId) || allProfilesCache[0];
-        if (activeP) {
-          currentActiveProfile = activeP;
-          profileLabel.textContent = activeP.name || '默认资料';
-        }
-
-        profileMenu.innerHTML = allProfilesCache.map(p => `
-          <div class="job-autofill-profile-item ${p.id === actId ? 'active' : ''}" data-id="${p.id}">
-            <span>${escapeHtml(p.name)}</span>
-            ${p.id === actId ? '<span>✓</span>' : ''}
-          </div>
-        `).join('');
-
-        profileMenu.querySelectorAll('.job-autofill-profile-item').forEach(item => {
-          item.addEventListener('click', (ev) => {
-            ev.stopPropagation();
-            const pid = item.getAttribute('data-id');
-            chrome.runtime.sendMessage({ action: 'setActiveProfile', profileId: pid }, (switchRes) => {
-              if (chrome.runtime.lastError) return;
-              if (switchRes && switchRes.success) {
-                profileMenu.style.display = 'none';
-                refreshProfilesMenu();
-                showNotification(`已切换为「${item.querySelector('span').textContent}」资料`, 'success');
-              }
-            });
-          });
-        });
-      }
-    });
-  }
-
-  function positionProfileMenu() {
-    const btnRect = profileBtn.getBoundingClientRect();
-    const toolbarRect = toolbar.getBoundingClientRect();
-    const leftOffset = btnRect.left - toolbarRect.left;
-    profileMenu.style.left = `${Math.max(0, leftOffset)}px`;
-    profileMenu.style.right = 'auto';
-
-    const spaceBelow = window.innerHeight - btnRect.bottom;
-    if (spaceBelow < 200 && btnRect.top > 200) {
-      profileMenu.style.bottom = 'calc(100% + 6px)';
-      profileMenu.style.top = 'auto';
-    } else {
-      profileMenu.style.top = 'calc(100% + 6px)';
-      profileMenu.style.bottom = 'auto';
-    }
-  }
-
-  profileBtn.addEventListener('click', (e) => {
-    e.stopPropagation();
-    if (dragCtl.wasDragging()) return;
-    const isOpen = profileMenu.style.display === 'flex';
-    if (isOpen) {
-      profileMenu.style.display = 'none';
-    } else {
-      positionProfileMenu();
-      profileMenu.style.display = 'flex';
-      refreshProfilesMenu();
-    }
-  });
-
-  document.addEventListener('click', (e) => {
-    if (!e.target.closest('#job-autofill-btn-profile') && !e.target.closest('#job-autofill-profile-menu')) {
-      profileMenu.style.display = 'none';
-    }
-  });
-
-  function showPanelAnimated(panel) {
-    panel.style.display = 'flex';
-    panel.classList.remove('job-autofill-panel-in');
-    void panel.offsetWidth;
-    panel.classList.add('job-autofill-panel-in');
-    panel.addEventListener('animationend', () => {
-      panel.classList.remove('job-autofill-panel-in');
-    }, { once: true });
-  }
-
-  // 3. 资料速查抽屉切换
-  const copyBtn = toolbar.querySelector('#job-autofill-btn-copy');
-  const copyPanel = document.getElementById('job-autofill-copy-panel');
-  copyBtn.addEventListener('click', (e) => {
-    e.stopPropagation();
-    if (dragCtl.wasDragging()) return;
-    const isOpen = copyPanel.style.display === 'flex';
-    if (isOpen) {
-      copyPanel.style.display = 'none';
-      copyPanel.classList.remove('job-autofill-panel-in');
-    } else {
-      showPanelAnimated(copyPanel);
-    }
-    copyBtn.classList.toggle('active', !isOpen);
-
-    if (!isOpen) {
-      // 关闭其他抽屉
-      document.getElementById('job-autofill-ai-panel').style.display = 'none';
-      document.getElementById('job-autofill-btn-ai').classList.remove('active');
-
-      const searchInput = copyPanel.querySelector('#job-autofill-copy-search-input');
-      if (searchInput) searchInput.value = '';
-      copyPanel.querySelectorAll('.job-autofill-tab-btn').forEach((b, i) => b.classList.toggle('active', i === 0));
-      updateFillTargetBar();
-
-      if (currentActiveProfile) {
-        renderCopyChips(currentActiveProfile, 'basic');
-      }
-      chrome.runtime.sendMessage({ action: 'getActiveProfile' }, (r) => {
-        if (chrome.runtime.lastError) return;
-        if (r?.profile) {
-          currentActiveProfile = r.profile;
-          const kw = searchInput ? searchInput.value.trim() : '';
-          if (kw) {
-            renderSearchResults(currentActiveProfile, kw);
-          } else {
-            const activeTab = copyPanel.querySelector('.job-autofill-tab-btn.active')?.dataset.tab || 'basic';
-            renderCopyChips(currentActiveProfile, activeTab);
-          }
-        }
-      });
-    }
-  });
-
-  // 4. AI 抽屉切换
-  const aiBtn = toolbar.querySelector('#job-autofill-btn-ai');
-  const aiPanel = document.getElementById('job-autofill-ai-panel');
-  aiBtn.addEventListener('click', (e) => {
-    e.stopPropagation();
-    if (dragCtl.wasDragging()) return;
-    const isOpen = aiPanel.style.display === 'flex';
-    if (isOpen) {
-      aiPanel.style.display = 'none';
-      aiPanel.classList.remove('job-autofill-panel-in');
-    } else {
-      showPanelAnimated(aiPanel);
-    }
-    aiBtn.classList.toggle('active', !isOpen);
-
-    if (!isOpen) {
-      // 关闭其他抽屉
-      copyPanel.style.display = 'none';
-      copyBtn.classList.remove('active');
-    }
-  });
-
-  // 5. 字段高亮探测切换
-  const scanBtn = toolbar.querySelector('#job-autofill-btn-scan');
-  scanBtn.addEventListener('click', (e) => {
-    e.stopPropagation();
-    if (dragCtl.wasDragging()) return;
-    toggleFieldHighlights();
-  });
-
-  // 7. 深色/浅色模式一键切换
-  const themeBtn = toolbar.querySelector('#job-autofill-btn-theme');
-  themeBtn.addEventListener('click', (e) => {
-    e.stopPropagation();
-    if (dragCtl.wasDragging()) return;
-    const currentTheme = dock.getAttribute('data-theme') || preferredTheme();
-    const nextTheme = currentTheme === 'light' ? 'dark' : 'light';
-    applyFloatTheme(nextTheme);
-
-    chrome.runtime.sendMessage({
-      action: 'updateSettings',
-      settings: { uiTheme: nextTheme }
-    }, () => { if (chrome.runtime.lastError) {} });
-  });
-
-  // 初始化数据
-  refreshProfilesMenu();
-
-  chrome.runtime.sendMessage({ action: 'getSettings' }, (response) => {
-    if (chrome.runtime.lastError) return;
-    const saved = response && response.success ? response.settings?.uiTheme : '';
-    applyFloatTheme(saved || theme);
   });
 }

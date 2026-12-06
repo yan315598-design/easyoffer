@@ -169,7 +169,11 @@ function collectYanyuRegionFields(regions, selectedElements) {
     const placeholder = el.placeholder || el.getAttribute('placeholder') || '';
     const domLabel = getClosestLabelText(el);
     if (!domLabel && !placeholder && !name) { noClue.add(key); return; }
+    const region = regions.find(r => r.controls ? r.controls.includes(el) :
+      regionControlOverlapRatio(visibleRegionControlRect(el),r) > REGION_OVERLAP_RATIO);
+    if (!region) return;
     const ref = {
+      ...(region.proofs?.get(el) || regionFieldScope(el,region)),
       el, signature: smartFillFieldSignature(el), id: el.id || '', name, nameOrdinal, position,
       tagName: el.tagName, type: (el.getAttribute('type') || '').toLowerCase(), domLabel,
       label: domLabel || placeholder, placeholder,
@@ -322,6 +326,7 @@ function enterRegionSelectMode(profile) {
     if (Math.hypot(event.clientX - start.x, event.clientY - start.y) < REGION_MIN_DRAG_PX) return;
     // Remember the actual fields at release. A later scroll can put a different row under this rectangle.
     rect.controls = listSmartFillFields().filter(el => regionControlOverlapRatio(visibleRegionControlRect(el), rect) > REGION_OVERLAP_RATIO);
+    rect.proofs = new Map(rect.controls.map(el => [el,regionFieldScope(el,rect)]));
     const anchor = rect.controls[0]?.getBoundingClientRect();
     rect.anchorLeft = anchor?.left;
     rect.anchorTop = anchor?.top;
@@ -488,7 +493,7 @@ function applySelectedRegionEntry(state, category, idx) {
   const entry = regionCategoryEntries(state.profile, category)[idx];
   if (!entry) return false;
   exitRegionFillMode();
-  void runRegionFill(state.refs, state.skippedHasValue, category, entry).then(result => {
+  void runRegionFill(state.refs, state.skippedHasValue, category, entry, state.profile).then(result => {
     if (result) publishSidePanel({ kind: 'regionResult', count: result.filled, profileId: state.profile.id });
   }).catch(error => {
     showNotification(error?.name === 'AbortError' ? '选区填入已取消' : '选区填入未能完成', 'warning');

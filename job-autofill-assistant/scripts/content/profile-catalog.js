@@ -14,7 +14,7 @@ function resolveSalaryField(job, label, fieldType = '') {
   job ||= {};
   const blocked = { value:'', reason:'salary_unit_unconfirmed' };
   const noValue = { value:'', reason:'no_profile_value' };
-  if (/含税|不含税|税前|税后|上限|下限|最高|最低|是否|pretax|after[- ]tax|before[- ]tax|minimum|maximum/.test(text)) return blocked;
+  if (/含税|不含税|税前|税后|上限|下限|最高|最低|薪(?:酬|资)?范围|月薪范围|年薪范围|是否|pre[- ]?tax|after[- ]tax|before[- ]tax|\b(?:min(?:imum)?|max(?:imum)?|range)\b/.test(text)) return blocked;
   const current = /^current/.test(type) || /^(?:目前|当前|current)/.test(text);
   const prefix = current ? 'current' : 'expected';
   const periodOf = s => {
@@ -34,10 +34,11 @@ function resolveSalaryField(job, label, fieldType = '') {
     return /元/.test(s) ? 'CNY' : '';
   };
   const scales = s => {
-    const matches = s.match(/万元?|千元?|(?<![a-z])k(?![a-z])|(?:美|日|港|欧|台)?元|美元|美金|英镑|人民币|港币|\b(?:usd|cny|rmb|eur|gbp|hkd|twd|jpy)\b/g) || [];
-    const named = [...new Set(matches.filter(v => /^万|^千|^k$|^元$/.test(v)).map(v => v.startsWith('万') ? 4 : v === '元' ? 0 : 3))];
-    if (named.length > 1) return -1;
-    return named.length ? named[0] : matches.length ? 0 : null;
+    if (/百|亿|億|\b(?:hundreds?|lakhs?|crores?|trillions?)\b/.test(s)) return -1;
+    const multiplier = s.match(/万|千|(?<![a-z])k(?![a-z])|\b(?:thousands?|millions?|billions?)\b/g) || [];
+    const powers = [...new Set(multiplier.map(v => v === '万' ? 4 : v.startsWith('million') ? 6 : v.startsWith('billion') ? 9 : 3))];
+    if (powers.length > 1 || /(?:万|千)元?\s*[/或]\s*元|元\s*[/或]\s*[千万元]/.test(s)) return -1;
+    return powers.length ? powers[0] : /元|美金|英镑|人民币|港币|\b(?:usd|cny|rmb|eur|gbp|hkd|twd|jpy)\b/.test(s) ? 0 : null;
   };
   const period = periodOf(text) || (/AnnualSalary$/.test(type) ? 'Annual' : /MonthlySalary$/.test(type) ? 'Monthly' : '');
   const explicitValue = period && period !== 'ambiguous' ? job[prefix + period + 'Salary'] : '';
