@@ -2,13 +2,77 @@
 // Loaded by both the content scripts and the browser sidebar.
 'use strict';
 
+// Resolve pay from its period, currency and unit before handing a number to any writer.
+// A year amount and a month amount are separate résumé fields; no twelve-month assumption.
+function resolveSalaryField(job, label, fieldType = '') {
+  const normalize = value => String(value ?? '').normalize('NFKC').toLowerCase().trim();
+  const text = normalize(label);
+  const type = String(fieldType).replace(/^extended:jobIntention:/, '');
+  if (!/^(?:expected|current)(?:Monthly|Annual)?Salary$/.test(type) &&
+      !/^(?:(?:期望|预期|期待|意向|当前|目前)(?:月薪|年薪|待遇|薪资|工资|薪酬)|薪资(?:要求|期望)|(?:expected|desired|current)\s+(?:(?:monthly|annual|yearly)\s+)?salary)/.test(text)) return null;
+  if (/币种|金额单位|薪资周期|结算周期/.test(text)) return null;
+  job ||= {};
+  const blocked = { value:'', reason:'salary_unit_unconfirmed' };
+  const noValue = { value:'', reason:'no_profile_value' };
+  if (/含税|不含税|税前|税后|上限|下限|最高|最低|是否|pretax|after[- ]tax|before[- ]tax|minimum|maximum/.test(text)) return blocked;
+  const current = /^current/.test(type) || /^(?:目前|当前|current)/.test(text);
+  const prefix = current ? 'current' : 'expected';
+  const periodOf = s => {
+    const year = /年薪|年包|每年|按年|[\/／]年|annual|yearly|per\s+year|\/yr\b/.test(s);
+    const month = /月薪|每月|按月|[\/／]月|monthly|per\s+month|\/mo\b/.test(s);
+    return year && month ? 'ambiguous' : year ? 'Annual' : month ? 'Monthly' : '';
+  };
+  const currencyOf = s => {
+    const currencies = [
+      ['USD', /美元|美金|\busd\b|us\$/], ['HKD', /港元|港币|\bhkd\b|hk\$/],
+      ['TWD', /台币|台幣|台元|\btwd\b|nt\$/], ['EUR', /欧元|欧币|€|\beur\b/],
+      ['GBP', /英镑|£|\bgbp\b/], ['JPY', /日元|日币|\bjpy\b/],
+      ['CNY', /人民币|人民幣|\brmb\b|\bcny\b/]
+    ].filter(([, re]) => re.test(s));
+    if (currencies.length === 1) return currencies[0][0];
+    if (currencies.length || /[$¥]|币|幣|[澳加新韩泰]元|\b(?:cad|aud|sgd|krw)\b/.test(s)) return '?';
+    return /元/.test(s) ? 'CNY' : '';
+  };
+  const scales = s => {
+    const matches = s.match(/万元?|千元?|(?<![a-z])k(?![a-z])|(?:美|日|港|欧|台)?元|美元|美金|英镑|人民币|港币|\b(?:usd|cny|rmb|eur|gbp|hkd|twd|jpy)\b/g) || [];
+    const named = [...new Set(matches.filter(v => /^万|^千|^k$|^元$/.test(v)).map(v => v.startsWith('万') ? 4 : v === '元' ? 0 : 3))];
+    if (named.length > 1) return -1;
+    return named.length ? named[0] : matches.length ? 0 : null;
+  };
+  const period = periodOf(text) || (/AnnualSalary$/.test(type) ? 'Annual' : /MonthlySalary$/.test(type) ? 'Monthly' : '');
+  const explicitValue = period && period !== 'ambiguous' ? job[prefix + period + 'Salary'] : '';
+  const value = normalize(explicitValue || job[prefix + 'Salary']);
+  if (!value) return noValue;
+  if (period === 'ambiguous') return blocked;
+  const numeric = /^(?:\d+(?:\.\d+)?|\d{1,3}(?:,\d{3})+(?:\.\d+)?)$/.test(value);
+  const targetScale = scales(text), targetCurrency = currencyOf(text);
+  if (!numeric) {
+    // Free-form answers are safe only in a free-form field with no unit or period constraint.
+    return !period && targetScale === null && !targetCurrency && !/\d/.test(value)
+      ? { value, reason:'' } : blocked;
+  }
+  const srcPeriod = explicitValue ? period : (!current && periodOf(normalize(job.salaryPeriod)));
+  const srcUnit = explicitValue ? '元' : normalize(job.salaryUnit);
+  const sourceScale = scales(srcUnit);
+  const selectedCurrency = currencyOf(normalize(job.salaryCurrency));
+  // Dedicated annual/monthly fields in the résumé schema are labelled 元.
+  if (explicitValue && selectedCurrency && selectedCurrency !== 'CNY') return blocked;
+  const srcCurrency = explicitValue ? 'CNY' : selectedCurrency;
+  if (!period || period !== srcPeriod || targetScale == null || targetScale < 0 || sourceScale == null || sourceScale < 0 ||
+      !srcCurrency || srcCurrency === '?' || !targetCurrency || targetCurrency !== srcCurrency) return blocked;
+  const [int, fraction = ''] = value.replace(/,/g,'').split('.');
+  const digits = int + fraction, at = int.length + sourceScale - targetScale;
+  const decimal = at <= 0 ? '0.' + '0'.repeat(-at) + digits : at >= digits.length ? digits.padEnd(at,'0') : digits.slice(0,at) + '.' + digits.slice(at);
+  return { value: decimal.replace(/^0+(?=\d)/, '').replace(/(\.\d*?)0+$/, '$1').replace(/\.$/, ''), reason:'' };
+}
+
 var  FIELD_LABELS = {
   partyJoinDate: '入党时间', leagueJoinDate: '入团时间',
   fullName: '姓名', firstName: '名', lastName: '姓', middleName: '中间名',
   phone: '手机号码', phoneType: '手机类型', email: '电子邮箱', gender: '性别', birthDate: '出生日期', idCard: '身份证号',
   politicalStatus: '政治面貌', ethnicity: '民族', hometown: '籍贯', graduationDate: '毕业时间', maritalStatus: '婚姻状况', currentCity: '现居住城市',
   emergencyContact: '紧急联系人', emergencyRelation: '联系人关系', emergencyPhone: '联系人电话',
-  expectedCity: '期望城市', expectedPosition: '期望岗位', expectedSalary: '期望薪资', availableDate: '到岗时间', referralCode: '内推码', recruitSource: '招聘渠道', willingToTravel: '是否可出差',
+  expectedCity: '期望城市', expectedPosition: '期望岗位', expectedSalary: '期望薪资', currentSalary: '当前薪资', availableDate: '到岗时间', referralCode: '内推码', referrerName: '内推人姓名', recruitSource: '招聘渠道', willingToTravel: '是否可出差',
   cet4: '英语四级', cet6: '英语六级', ielts: '雅思成绩', toefl: '托福成绩', otherLanguages: '其他外语', awards: '荣誉奖项', certificates: '资格证书', certificateCode: '证书编号', certificateIssuer: '颁发机构', certificateDate: '取得日期', certificateExpiryDate: '有效期至',
   familyName: '家庭成员姓名', familyRelation: '亲属关系', familyEmployer: '家庭成员工作单位', familyPosition: '家庭成员职务', familyPhone: '家庭成员电话',
   school: '毕业院校', college: '所属学院', major: '专业名称', degree: '学历', degreeType: '培养方式', schoolType: '院校层次', gpa: 'GPA绩点', rank: '成绩排名', courses: '主修课程', eduStartDate: '入学时间', eduEndDate: '毕业时间',
@@ -359,6 +423,7 @@ function getCopyItemsForCategory(profile, category) {
     pushCopyRow(items, '薪资结算周期', ji.salaryPeriod);
     pushCopyRow(items, '到岗时间', ji.availableDate);
     pushCopyRow(items, '内推码', ji.referralCode);
+    pushCopyRow(items, '内推人姓名', ji.referrerName);
     pushCopyRow(items, '招聘渠道', ji.recruitSource);
     pushCopyRow(items, '出差意愿', ji.willingToTravel);
     pushCopyRow(items, '服从调剂', ji.acceptAdjustment);
@@ -387,7 +452,7 @@ function getCopyItemsForCategory(profile, category) {
 
     // 动态自动探测：捕获 basicInfo 与 jobIntention 中后续新增的未知字段
     const knownBasicKeys = ['fullName', 'firstName', 'lastName', 'middleName', 'phone', 'phoneType', 'email', 'idCard', 'gender', 'birthDate', 'politicalStatus', 'partyJoinDate', 'leagueJoinDate', 'ethnicity', 'nationality', 'hometown', 'sourcePlace', 'registeredAddress', 'currentCity', 'location', 'city', 'maritalStatus', 'graduationDate', 'height', 'weight', 'health', 'address', 'state', 'street', 'zipCode', 'country', 'emergencyContact', 'emergencyPhone', 'emergencyRelation', 'github', 'website', 'linkedin', 'twitter', 'englishName', 'wechat', 'qq', 'idCardType', 'bloodType', 'registeredAddressType', 'religion', 'honor', 'specialSkills', 'openToWork', 'permanentResidencePermit', 'jobSources', 'foreignCitizenship', 'relativesEmployed', 'yearsOfWork', 'lastNamePinyin', 'firstNamePinyin', 'namePinyinFull', 'personalPromise'];
-    const knownIntentionKeys = ['expectedCity', 'expectedPosition', 'expectedSalary', 'salaryCurrency', 'salaryUnit', 'salaryPeriod', 'availableDate', 'referralCode', 'recruitSource', 'willingToTravel', 'acceptAdjustment', 'acceptCounty'];
+    const knownIntentionKeys = ['expectedCity', 'expectedPosition', 'expectedSalary', 'salaryCurrency', 'salaryUnit', 'salaryPeriod', 'availableDate', 'referralCode', 'referrerName', 'recruitSource', 'willingToTravel', 'acceptAdjustment', 'acceptCounty'];
     appendUndiscoveredFields(items, b, knownBasicKeys, 'basicInfo');
     appendUndiscoveredFields(items, ji, knownIntentionKeys, 'jobIntention');
   }

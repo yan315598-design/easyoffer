@@ -721,18 +721,7 @@ function showRegionEntryPanel() {
 
 // 选区填入的系统提示词（硬性规则与 ai.smart_fill 一致，资料来源改为单条选定条目）
 function regionFillSystemPrompt() {
-  return [
-    '你是网申表单的字段匹配助手。用户已在页面上框选一段经历区域，并选定了一条资料条目，任务是判断框内每个字段应填入选定条目中的哪个值。',
-    '硬性规则：',
-    '1. 只输出严格的 JSON 数组，不要 markdown 代码块、不要任何解释文字，格式：[{"position":字段序号,"value":"要填的值"}]',
-    '2. 只能使用【选定条目资料】中出现过的信息；条目里没有对应内容的字段绝不能出现在结果里，禁止虚构、推断或补全',
-    '3. options 不为空的字段是下拉框，value 必须从选项原文中原样选择，一个字都不能改',
-    '4. 日期类字段按 placeholder/maxLength 暗示的格式输出（如 2024-06 或 2024-06-30），没有提示时用 YYYY-MM',
-    '5. value 必须简短、可直接填入输入框，不带单位说明、引号或多余文字',
-    '6. widgetSelect: true 的字段是组件下拉框（选项未展开收集），value 必须填选项的常见原文',
-    '7. cascadeGroup 相同的多个字段是同一组级联下拉（如 省/市/区）：只对 level=1 的字段返回一项，value 用数组按层级给出各级选项原文，例如 {"position":12,"value":["广东省","潮州市"]}；数组长度等于层级数，不要为 level>1 的字段单独返回',
-    '8. 起止时间若拆成两个独立字段（开始/结束），分别填条目的开始与结束时间；单个整段字段填「开始 至 结束」'
-  ].join('\n');
+  return smartFillSystemPrompt();
 }
 
 // 选区填入引擎：第一层 label 规则匹配 → 第二层 AI 匹配（规则未命中的字段）→ 汇总反馈。
@@ -751,6 +740,7 @@ async function regionFillApply(refs, skippedHasValue, category, entry, settings,
   const ruleHits = [];
   const dateHits = [];
   for (const ref of refs) {
+    if (aiHumanField(ref.label || '', detectField(ref.el)?.fieldType)) continue;
     if (ref.cascadeGroupId) continue; // 级联组只能整组取值（如省/市/区），交给 AI 层
     const hit = regionMatchRuleField(regionRefLabelText(ref), fields);
     if (!hit) continue;
@@ -801,18 +791,18 @@ async function regionFillApply(refs, skippedHasValue, category, entry, settings,
   if (remaining.length && aiReady) {
     showAiProgress(`选区填入：AI 匹配 ${remaining.length} 个字段…`);
     try {
-      const entryJson = JSON.stringify(category === 'basicInfo' ? basicInfoForUse(entry) : entry);
+      const clean = aiTextFilter(currentActiveProfile || { [category]:entry });
       for (let i = 0; i < remaining.length; i += SMART_FILL_BATCH_SIZE) {
         await waitForFillCheckpoint(task);
-        const batch = remaining.slice(i, i + SMART_FILL_BATCH_SIZE);
-        const payload = batch.map(smartFillFieldPayload);
-        const userPrompt =
-          `【选定条目资料】\n${entryJson}\n\n` +
-          `【待填字段】\n${JSON.stringify(payload)}\n\n` +
-          '请对照选定条目逐个判断：条目中有明确对应值的字段才输出，严格按 [{"position":字段序号,"value":"要填的值"}] 的 JSON 数组返回；条目中没有对应信息的字段不要出现在结果里。';
+        const batch = remaining.slice(i, i + SMART_FILL_BATCH_SIZE).filter(ref => {
+          assignAiCatalog(ref, category, entry);
+          return ref.aiCatalog.size > 0;
+        });
+        if (!batch.length) continue;
+        const userPrompt = JSON.stringify(batch.map(ref => aiMappingPayload(ref, clean)));
         let aiRes = null;
         try {
-          aiRes = await askAi(userPrompt, regionFillSystemPrompt(), 3000);
+          aiRes = await askAi(userPrompt, regionFillSystemPrompt(), 3000, signal);
         } catch (err) {
           if (err?.name === 'AbortError') throw err;
           if (typeof appLog !== 'undefined') appLog.error('content', 'region.ai_error', '选区填入 AI 调用异常', err?.message || String(err));

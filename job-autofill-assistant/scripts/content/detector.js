@@ -37,7 +37,8 @@ var  FIELD_ALIASES = [
   ['expectedPosition', ['期望职位', '期望岗位', '意向岗位', '求职岗位', '目标职位', '应聘职位', '求职意向']],
   ['expectedSalary', ['期望薪资', '期望月薪', '薪资要求', '期望年薪']],
   ['availableDate', ['最快到岗', '到岗时间', '可入职时间']],
-  ['referralCode', ['内推码', '推荐码', '推荐人', '伯乐码', '内推人']],
+  ['referralCode', ['内推码', '推荐码', '伯乐码', 'referralcode']],
+  ['referrerName', ['内推人姓名', '内部推荐人姓名', 'referrername']],
   ['recruitSource', ['了解招聘信息的渠道', '招聘渠道', '信息来源', '获知渠道', '渠道来源']],
   ['yearsOfWork', ['工作经验', '工作年限', '工作年数']],
   ['willingToTravel', ['是否愿意出差', '是否接受出差', '出差意愿', '驻外意愿']],
@@ -274,6 +275,14 @@ function detectField(element) {
   };
 
   const qualifier = fieldOwnerHint(element, features);
+  const referralLabel = String(features.label || features.placeholder || '').normalize('NFKC').trim();
+  const mentionsCode = /内推码|推荐码|伯乐码|referral\s*code/i.test(referralLabel);
+  const mentionsPerson = /(?:内推人|推荐人|推荐员工|referrer)\s*(?:的?姓名|名字|name)?/i.test(referralLabel);
+  if (mentionsCode && mentionsPerson && /或|\/|\bor\b/i.test(referralLabel)) return finish('unknown', 'ambiguous_alias', 0);
+  if (!mentionsCode && /^(?:公司|企业|内部)?(?:内推人|推荐员工)(?:的?姓名|名字)?$|^(?:内部)?推荐人(?:的?姓名|名字)?$|^referrer(?:['’]s)?\s*(?:full\s*)?name$/i.test(referralLabel) &&
+      !(/^(?:推荐人|推荐人姓名)$/.test(referralLabel) && ['work','project'].includes(features.section))) {
+    return finish('referrerName', 'globalAlias');
+  }
   if (!qualifier && isMokaForm() && element.closest('[class*="apply-field-"]')) {
     if (/^(年|月)$/.test(element.placeholder || '')) return null;
     const label = features.label;
@@ -294,6 +303,10 @@ function detectField(element) {
     ? features.placeholder : (features.label || features.placeholder));
   const section = features.section;
   const rawLabel = String(features.label || '').trim();
+  if (/^(?:(?:期望|预期|期待|意向|目前|当前)(?:月薪|年薪|待遇|工资|薪资|薪酬)|薪资(?:要求|期望)|(?:expected|desired|current)\s+(?:(?:monthly|annual|yearly)\s+)?salary)/i.test(rawLabel) &&
+      !/币种|金额单位|结算周期|薪资周期/.test(rawLabel)) {
+    return finish(/^(?:目前|当前|current)/i.test(rawLabel) ? 'currentSalary' : 'expectedSalary', 'globalAlias');
+  }
   if (rawLabel === '加入党派时间' && element.closest('.form-item--phoenix')) {
     return finish(membershipDateKey(beisenPartyStatus(element.closest('.ux-standard-form'))), 'extendedExact');
   }
@@ -350,10 +363,6 @@ function detectField(element) {
       '了解招聘信息的渠道': 'recruitSource',
       '是否接受岗位调剂': 'extended:jobIntention:acceptAdjustment',
       '是否接受调剂': 'extended:jobIntention:acceptAdjustment',
-      '期望月薪': 'extended:jobIntention:expectedMonthlySalary',
-      '期望年薪': 'extended:jobIntention:expectedAnnualSalary',
-      '当前月薪': 'extended:jobIntention:currentMonthlySalary',
-      '当前年薪': 'extended:jobIntention:currentAnnualSalary',
       '期望城市（多选）': 'expectedCity'
     }[rawLabel];
     if (offerLinkField) return finish(offerLinkField, 'extendedExact');

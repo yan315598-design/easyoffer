@@ -311,19 +311,13 @@ class ResumeParser {
     return await this.callOpenAICompatible(settings, provider, messages, options);
   }
 
-  sleep(ms) {
-    const signal = this.activeController && this.activeController.signal;
-    if (!signal) return new Promise((resolve) => setTimeout(resolve, ms));
-    return new Promise((resolve, reject) => {
-      if (signal.aborted) {
-        reject(new Error('解析已取消'));
-        return;
-      }
-      const timer = setTimeout(resolve, ms);
-      signal.addEventListener('abort', () => {
-        clearTimeout(timer);
-        reject(new Error('解析已取消'));
-      }, { once: true });
+  sleep(ms, signal = this.activeController?.signal) {
+    if (!signal) return new Promise(resolve => setTimeout(resolve, ms));
+    return new Promise((resolve,reject) => {
+      const abort = () => { clearTimeout(timer); reject(new Error('请求已取消')); };
+      const timer = setTimeout(() => { signal.removeEventListener('abort',abort); resolve(); },ms);
+      if (signal.aborted) return abort();
+      signal.addEventListener('abort',abort,{once:true});
     });
   }
 
@@ -349,7 +343,7 @@ class ResumeParser {
     return `${label} API 错误 (${status}): ${detail}`;
   }
 
-  async fetchJsonRetry(url, init, label) {
+  async fetchJsonRetry(url, init, label, signal = this.activeController?.signal) {
     const maxAttempts = 3;
     let lastError = null;
     for (let attempt = 1; attempt <= maxAttempts; attempt++) {
@@ -357,7 +351,7 @@ class ResumeParser {
       const safeUrl = typeof appLogSafeUrl === 'function' ? appLogSafeUrl(url) : String(url).split('?')[0];
       emitLog('info', 'model.request', `${label} 请求开始（第 ${attempt}/${maxAttempts} 次）`, { url: safeUrl });
       try {
-        if (this.activeController) init.signal = this.activeController.signal;
+        if (signal) init.signal = signal;
         const response = await fetch(url, init);
         const text = await response.text();
         const ms = Date.now() - started;
@@ -390,7 +384,7 @@ class ResumeParser {
         if (!this.isBusyError(lastError) || attempt === maxAttempts) throw lastError;
         console.warn(`[${label}] 请求失败，${attempt}/${maxAttempts} 次，稍后重试:`, lastError.message);
       }
-      await this.sleep(1500 * Math.pow(2, attempt - 1));
+      await this.sleep(1500 * Math.pow(2, attempt - 1), signal);
     }
     throw lastError || new Error(`${label} 请求失败`);
   }
@@ -418,7 +412,7 @@ class ResumeParser {
         Authorization: `Bearer ${settings.aiApiKey}`
       },
       body: JSON.stringify(body)
-    }, provider.label);
+    }, provider.label, options.signal);
 
     if (!data.choices || !data.choices[0] || !data.choices[0].message) {
       throw new Error(`${provider.label} 返回数据格式异常`);
@@ -498,7 +492,7 @@ class ResumeParser {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(body)
-    }, 'Gemini');
+    }, 'Gemini', options.signal);
     return this.extractGeminiText(data);
   }
 

@@ -272,13 +272,19 @@ async function handleDataAfterEditorSave(request, sender) {
 chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
   if (['flushProfileEditor', 'finishProfileImport'].includes(request.action)) return false;
   if (request.action === 'getEditorIdentity') { sendResponse({ documentId: sender.documentId }); return false; }
-  if (['aiGenerate', 'parseResume'].includes(request.action)) return dispatchMessage(request, sender, sendResponse);
+  if (['aiGenerate', 'cancelAiGenerate', 'parseResume'].includes(request.action)) return dispatchMessage(request, sender, sendResponse);
   const needsSavedEditor = ['exportData', 'importData', 'writeSnapshot'].includes(request.action) ||
     (request.action === 'addProfile' && !!request.sourceProfileId);
   const result = needsSavedEditor ? handleDataAfterEditorSave(request, sender) : queueDataMessage(request, sender);
   result.then(sendResponse).catch(error => sendResponse({ success: false, error: error.message }));
   return true;
 });
+
+const pendingAiRequests = new Map();
+function aiRequestKey(sender,id) {
+  return typeof id === 'string' && id.length > 0 && id.length <= 96
+    ? JSON.stringify([sender?.tab?.id ?? null,sender?.frameId ?? null,sender?.documentId ?? null,id]) : null;
+}
 
 function dispatchMessage(request, sender, sendResponse) {
   console.log('[易offer] 收到消息:', request.action);
@@ -388,8 +394,12 @@ function dispatchMessage(request, sender, sendResponse) {
       return true;
     }
 
+    case 'cancelAiGenerate':
+      pendingAiRequests.get(aiRequestKey(sender,request.requestId))?.abort();
+      sendResponse({success:true});
+      return true;
     case 'aiGenerate':
-      handleAiGenerate(request.prompt, request.systemPrompt, sendResponse, request.maxTokens);
+      handleAiGenerate(request.prompt, request.systemPrompt, sendResponse, request.maxTokens, aiRequestKey(sender,request.requestId));
       return true;
 
     default:
@@ -401,7 +411,11 @@ function dispatchMessage(request, sender, sendResponse) {
 // 消息处理函数
 // ============================================================================
 
-async function handleAiGenerate(prompt, systemPrompt, sendResponse, maxTokens) {
+async function handleAiGenerate(prompt, systemPrompt, sendResponse, maxTokens, requestKey) {
+  if (requestKey && pendingAiRequests.has(requestKey)) { sendResponse({success:false,error:'重复的 AI 请求'}); return; }
+  const controller = new AbortController();
+  if (requestKey) pendingAiRequests.set(requestKey,controller);
+  const timer = setTimeout(()=>controller.abort(),90000);
   try {
     const settings = await storageManager.getSettings();
     if (!settings.aiEnabled || !settings.aiApiKey) {
@@ -422,14 +436,18 @@ async function handleAiGenerate(prompt, systemPrompt, sendResponse, maxTokens) {
     const reply = await resumeParser.chat(settings, messages, {
       temperature: 0.3,
       maxTokens: tokenLimit,
+      signal: controller.signal,
       enableThinking: false
     });
     sendResponse({ success: true, text: reply });
   } catch (error) {
     sendResponse({
       success: false,
-      error: error.message || 'AI 生成失败'
+      error: controller.signal.aborted ? 'AI 请求已结束' : error.message || 'AI 生成失败'
     });
+  } finally {
+    clearTimeout(timer);
+    if (requestKey) pendingAiRequests.delete(requestKey);
   }
 }
 

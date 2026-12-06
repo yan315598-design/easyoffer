@@ -232,28 +232,7 @@ function showYanyuTaskResult(result) {
   shadow.querySelector('[data-yy-cancel]').style.display = yanyuDockState.running ? 'inline' : 'none';
   const list = shadow.querySelector('[data-yy-task-list]');
   list.innerHTML = '';
-  const reasons = {
-    no_profile_value: '当前资料缺少对应值',
-    language_score_ambiguous: '同一考试有多条成绩，请在外语能力里设为默认',
-    numeric_score_required: '网站需要数字成绩，请核对资料',
-    low_confidence: '字段含义需要确认',
-    write_failed_or_option_not_found: '控件未确认或没有匹配选项',
-    value_reset: '网页清空或改写了选中值',
-    validation_failed: '网页校验未通过',
-    record_ambiguous: '无法确认该网页行对应的简历条目',
-    conflicting_highest_education: '多段教育经历同时标为最高全日制学历',
-    document_type_mismatch: '请核对证件类型与号码',
-    region_district_unavailable: '简历中的区县不在网站列表，请核对现行区县',
-    salary_unit_unconfirmed: '请核对金额、币种和年薪单位',
-    manual_confirmation_required: '该声明需要本人确认',
-    dependent_option_unconfirmed: '请先核对本行语种和考试',
-    political_status_unconfirmed: '请先核对网页党派与简历政治面貌',
-    beisen_control_mismatch: '网页未确认与简历匹配的选项',
-    range_not_committed: '日期范围未确认',
-    date_precision_required: '网站需要具体日期，请核对资料',
-    field_timeout: '等待控件响应超时',
-    unrecognized_field: '尚未识别此字段'
-  };
+  const reasons = FILL_REASON_TEXT;
   const priorities = { date_precision_required: 1, write_failed_or_option_not_found: 1 };
   const rows = [
     ...(result?.structure?.manual || []).map(reason => ({ label: '多条经历', reason, status: 'needs_review', priority: 0 })),
@@ -289,7 +268,7 @@ function showYanyuTaskResult(result) {
         try { row.element.focus({ preventScroll: true }); } catch {}
       });
       item.appendChild(locate);
-      if (row.value !== undefined && !['skipped_has_value', 'filled'].includes(row.status) && row.reason !== 'date_precision_required') {
+      if (row.value !== undefined && !['skipped_has_value', 'filled'].includes(row.status) && fillIssueCanRetry(row.reason) && !row.element.closest('.ant-picker-range')) {
         const retry = document.createElement('button');
         retry.type = 'button';
         retry.textContent = '重试';

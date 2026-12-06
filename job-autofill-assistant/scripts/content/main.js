@@ -26,17 +26,22 @@ function publishSidePanel(message) {
 
 function getFillPageSummary() {
   const fields = new Set(discoverFillFields(document, contentMainState.watchSummaryRoot));
+  if (contentMainState.pageObserver) contentMainState.summaryFields = fields;
+  return describeFillPage(fields.size);
+}
+
+function describeFillPage(count) {
   // Some resume editors start with empty repeatable sections, or just a resume attachment.
-  const hasResumeForm = fields.size > 0 || [...document.querySelectorAll('input[type="file"]')].some(node =>
+  const hasResumeForm = count > 0 || [...document.querySelectorAll('input[type="file"]')].some(node =>
     !node.disabled && attachmentSlot(node) &&
     (isElementTrulyVisible(node) || isElementTrulyVisible(node.parentElement))) ||
     repeatModules().some(module => repeatAddControl(module, []));
-  return { fillableCount: fields.size, hasResumeForm };
+  return { fillableCount: count, hasResumeForm };
 }
 
-function publishPageSummary() {
+function publishPageSummary(summary) {
   if (!contentMainState.sidePanelPorts?.size) return;
-  const summary = getFillPageSummary();
+  summary ||= getFillPageSummary();
   if (contentMainState.lastPageSummary?.fillableCount === summary.fillableCount &&
       contentMainState.lastPageSummary?.hasResumeForm === summary.hasResumeForm) return;
   contentMainState.lastPageSummary = summary;
@@ -45,30 +50,88 @@ function publishPageSummary() {
 
 function observeFillPageSummary() {
   if (contentMainState.pageObserver) return;
+  const dirty = new Set(), observers = new Map();
+  const interesting = 'input,select,textarea,iframe,button,label,[role],[aria-haspopup],[contenteditable],[data-profile-section],h1,h2,h3,h4';
+  const ignored = '[id^="job-autofill-"],[role="listbox"]';
+  const frameFor = root => { try { return root.defaultView?.frameElement; } catch { return null; } };
+  const parent = node => node.parentNode || node.host || (node.nodeType === 9 && frameFor(node)) || null;
+  const inside = (node, scopes) => {
+    for (; node; node = parent(node)) if (scopes.has(node)) return true;
+    return false;
+  };
+  const onPage = node => {
+    // Documents of old iframe navigations can still report isConnected.
+    for (let root = node?.getRootNode(); root; root = node?.getRootNode()) {
+      if (root === document) return true;
+      node = root.host || frameFor(root);
+      if (!node || (!root.host && node.contentDocument !== root)) return false;
+    }
+    return false;
+  };
+  let removed = false;
   let timer;
   const schedule = () => {
     if (timer) return;
     timer = setTimeout(() => {
       timer = null;
       if (activeFillTask?.running) { schedule(); return; }
-      publishPageSummary();
+      const fields = contentMainState.summaryFields;
+      if (!fields || dirty.has(document) || dirty.has(document.documentElement) || dirty.has(document.body)) {
+        publishPageSummary();
+      } else {
+        // Forget the previous contents of changed subtrees, then discover just their new fields.
+        for (const field of fields) if (inside(field, dirty) || (removed && !onPage(field))) fields.delete(field);
+        for (const node of dirty) {
+          if (!onPage(node) || inside(parent(node), dirty)) continue;
+          let host = node, visible = true;
+          while (host) {
+            if (host.closest?.('[hidden],[inert],[role="listbox"]')) { visible = false; break; }
+            const root = host.getRootNode();
+            host = root.host || frameFor(root);
+            if (host?.tagName === 'IFRAME' && !isElementTrulyVisible(host)) { visible = false; break; }
+          }
+          if (visible) for (const field of discoverFillFields(node, contentMainState.watchSummaryRoot)) fields.add(field);
+        }
+        publishPageSummary(describeFillPage(fields.size));
+      }
+      if (removed) for (const [root, stop] of observers) if (!onPage(root)) { stop(); observers.delete(root); }
+      dirty.clear(); removed = false;
     }, 220);
   };
-  const observer = new MutationObserver(mutations => {
-    if (!mutations.every(m => m.target.closest?.('[id^="job-autofill-"]'))) schedule();
-  });
-  const roots = new WeakSet(), events = new AbortController();
+  const relevant = node => node?.nodeType === 1 && !node.closest(ignored) &&
+    (node.matches(interesting) || node.shadowRoot || node.childElementCount > 0);
+  const handle = mutations => {
+    for (const m of mutations) {
+      if (m.target.closest?.(ignored)) continue;
+      if (m.target.nodeName === 'STYLE' || m.target.nodeName === 'HEAD') { dirty.add(document); continue; }
+      if (m.type === 'attributes') {
+        if (relevant(m.target)) dirty.add(m.target);
+      } else {
+        for (const node of m.addedNodes) if (relevant(node)) dirty.add(node);
+        for (const node of m.removedNodes) if (relevant(node)) removed = true;
+        // Some widgets switch the inner input or change a label inside the same wrapper.
+        const wrapper = m.target.closest?.('label,[role="combobox"],[aria-haspopup="listbox"],button,h1,h2,h3,h4');
+        if (wrapper) {
+          dirty.add(wrapper);
+          if (wrapper.control) dirty.add(wrapper.control);
+        }
+      }
+    }
+    if (dirty.size || removed) schedule();
+  };
   contentMainState.watchSummaryRoot = root => {
-    if (roots.has(root)) return;
-    roots.add(root);
+    if (observers.has(root)) return;
+    const observer = new MutationObserver(handle);
     observer.observe(root, {childList: true, subtree: true, attributes: true,
-      attributeFilter: ['disabled', 'readonly', 'hidden', 'aria-disabled', 'class', 'style', 'type']});
-    root.addEventListener('load', event => { if (event.target.tagName === 'IFRAME') schedule(); }, {capture: true, signal: events.signal});
+      attributeFilter: ['disabled', 'readonly', 'hidden', 'inert', 'aria-disabled', 'class', 'style', 'type','role','aria-haspopup','contenteditable','required','aria-required']});
+    const loaded = event => { if (event.target.tagName === 'IFRAME') { dirty.add(event.target); removed = true; schedule(); } };
+    root.addEventListener('load', loaded, true);
+    observers.set(root, () => { observer.disconnect(); root.removeEventListener('load', loaded, true); });
   };
   contentMainState.watchSummaryRoot(document);
   contentMainState.pageObserver = () => {
-    observer.disconnect();
-    events.abort();
+    for (const stop of observers.values()) stop();
+    observers.clear(); dirty.clear(); contentMainState.summaryFields = null;
     contentMainState.watchSummaryRoot = null;
     clearTimeout(timer);
     contentMainState.pageObserver = null;
@@ -144,12 +207,17 @@ async function applySidePanelRow(request, target) {
     for (const field of fields) {
       if (field.keep) continue;
       await waitForFillCheckpoint(task);
-      if (signal.aborted || request.url !== location.href || !root.isConnected ||
+      if (signal.aborted || getFillTarget()?.id !== target.id || request.url !== location.href || !root.isConnected ||
           !root.contains(field.input) || !resolveFillTarget(field.input) || fieldHasValue(field.input) ||
           repeatFieldKey(module.section, detectField(field.input)?.fieldType) !== field.key ||
           fillTargetLabelDrifted(field.label, fillTargetLabelOf(field.input))) { pending++; continue; }
-      if (await fillField(field.input, field.value, { signal, task })) writes.push(field);
-      else pending++;
+      task.quickWriteTarget = field.input;
+      try {
+        if (await fillField(field.input, field.value, { signal, task })) writes.push(field);
+        else pending++;
+      } finally {
+        task.quickWriteTarget = null;
+      }
     }
     if (writes.length) await sleep(450);
     for (const field of writes) {
@@ -195,10 +263,10 @@ function panelPendingRow(run, row, index, proof) {
     durationMs: Number.isFinite(row.durationMs) && row.durationMs >= 0 ? Math.round(row.durationMs) : null,
     via: ['sectionAlias','globalAlias','dateHint','extendedExact','patternExact','patternFuzzy','autocomplete','inputType',
       'unresolved_owner','ambiguous_alias','ambiguous_date','userCorrection'].includes(row.via) ? row.via : 'unknown'};
-  const retryReasons = /^(field_timeout|value_reset|validation_failed|write_failed_or_option_not_found|dropdown_no_match|dropdown_not_open|selection_unconfirmed)$/;
   info.locatable = Boolean(field?.isConnected || proof);
-  info.retryable = Boolean(field?.isConnected && !proof && (typeof row.value === 'string' || typeof row.value === 'number') &&
-    String(row.value).trim() && row.confidence >= FIELD_WRITE_MIN_CONFIDENCE && retryReasons.test(row.reason));
+  info.retryable = Boolean(field?.isConnected && !proof && !field.closest('.ant-picker-range') &&
+    (typeof row.value === 'string' || typeof row.value === 'number') && String(row.value).trim() &&
+    row.confidence >= FIELD_WRITE_MIN_CONFIDENCE && fillIssueCanRetry(row.reason));
   run.issueEntries.set(info.id, {info, row, proof, anchor, label: field?.isConnected ? fillTargetLabelOf(field) : ''});
   return info;
 }
@@ -242,6 +310,9 @@ async function actOnPanelIssue(request) {
   const entry = run.issueEntries.get(request.id);
   const input = entry && panelIssueField(entry);
   if (!input || !isElementTrulyVisible(input)) return {error: '网页已更换该字段，请重新扫描。'};
+  if (request.operation === 'quick' && entry.row.reason === 'manual_confirmation_required') {
+    return {error: '请在网页核对后亲自确认。'};
+  }
   if (request.operation === 'locate' || request.operation === 'quick') {
     input.scrollIntoView({block: 'center', inline: 'nearest'});
     input.focus({preventScroll: true});
@@ -755,7 +826,7 @@ globalThis.__CAPYBARA_SMART_FILL_TEST_HOOKS__ = {
   fillSmartFillCascadeGroup,
   fillForm,
   cancelActiveFillTask,
-  buildSmartFillProfileDigest,
+  assignAiCatalog,
   matchFieldType,
   computeAgeFromBirthDate,
   getCopyItemsForCategory,
@@ -764,7 +835,7 @@ globalThis.__CAPYBARA_SMART_FILL_TEST_HOOKS__ = {
   resolveSmartFillField,
   aiSmartFill,
   isWidgetSelectTrigger,
-  smartFillFieldPayload,
+  aiMappingPayload,
   validateSmartFillValue,
   fillField,
   setFillTargetFromElement,

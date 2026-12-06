@@ -439,7 +439,10 @@ async function fillXhsForm(profile, options = {}) {
         status = 'failed'; reason = err?.message || String(err);
         manualFields.push(label); markManual(input, label);
       }
-      fieldResults.push({ ...fillResultEntry(input, { fieldType: label }, status, reason, actual), label });
+      if (status === 'filled' && input.closest('.ant-picker')) options.deferVerification?.(input, Date.now() + 420);
+      fieldResults.push({ ...fillResultEntry(input, { fieldType: label }, status, reason, actual),
+        targetLabel: getClosestLabelText(input),
+        label: range ? label + ' · ' + (i === 0 ? '开始日期' : '结束日期') : label });
     }
   }
   return { filledCount, manualFields, results: fieldResults, fieldResults, isForm: true };
@@ -1059,9 +1062,9 @@ async function fillBeisenForm(profile, options = {}) {
   const join = (...values) => values.filter(Boolean).join('\n');
   const basic = profile.basicInfo || {};
   const job = profile.jobIntention || {};
-  const salaryUnitMatches = /^(人民币|CNY|RMB)$/i.test(job.salaryCurrency) && job.salaryUnit === '万元' && job.salaryPeriod === '年薪';
+  const annualSalary = resolveSalaryField(job, '期望待遇(万元/年)', 'expectedSalary');
   const intent = {'期望工作城市': job.expectedCity, '是否服从调剂': job.acceptAdjustment, '是否愿意去县级公司工作': job.acceptCounty,
-    '期望待遇(万元/年)': salaryUnitMatches ? job.expectedSalary : ''};
+    '期望待遇(万元/年)': annualSalary.value};
   const partyDate = basic[membershipDateKey(basic.politicalStatus)];
   for (const form of allForms) {
     await waitForFillCheckpoint(options?.task);
@@ -1122,6 +1125,7 @@ async function fillBeisenForm(profile, options = {}) {
       const input = item.querySelector('input:not([type="file"]):not([type="hidden"]), textarea, select');
       const control = input || radios[0];
       if (!control) continue;
+      if (isReviewOnlyCheck(control)) continue;
       const plainText = !radios.length && isBeisenPlainText(input);
       siteFieldClaim(options, control, label);
       item.querySelectorAll('input[type=radio]').forEach(el => options.attemptedFields?.add(el));
@@ -1472,6 +1476,7 @@ async function fillConfirmedDeclarations(profile, options) {
   const currentHost = location.hostname.toLowerCase();
   const items = [], seen = new Set();
   for (const input of document.querySelectorAll('input,select,textarea')) {
+    if (isReviewOnlyCheck(input)) continue;
     if (input.disabled || (!isElementTrulyVisible(input) && !isElementTrulyVisible(input.closest('label.tec-radio')))) continue;
     const root = questionContainer(input);
     if (seen.has(root)) continue;
@@ -2092,12 +2097,15 @@ async function fillExtendedFields(profile, options) {
     if (section === 'awards' && label === '获奖情况描述/链接') value = [entry?.description, entry?.url].filter(Boolean).join('\n');
     if (section === 'patents' && label === '专利描述/链接') value = [entry?.description, entry?.url].filter(Boolean).join('\n');
     if (!value && label === '自我评价及求职目标') value = [profile.commonAnswers?.selfEvaluation, profile.commonAnswers?.careerGoal].filter(Boolean).join('\n') || profile.introTemplates?.default;
-    if (!value && label.normalize('NFKC') === '期望待遇(万元/年)') {
-      const salary = profile.jobIntention || {};
-      if (salary.expectedSalary && (!/^(人民币|CNY|RMB)$/.test(salary.salaryCurrency) || salary.salaryUnit !== '万元' || salary.salaryPeriod !== '年薪')) {
-        markManual(input, `${salary.expectedSalary}（请确认币种、万元单位和年薪周期）`); continue;
+    const salary = resolveSalaryField(profile.jobIntention, salaryLabelWithUnit(input, label), mappedKey || '');
+    if (salary) {
+      if (salary.reason) {
+        const previous = resultsByField.get(input);
+        if (previous) Object.assign(previous, {status:'needs_review', reason:salary.reason, value:undefined});
+        else options?.results?.push(fillResultEntry(input, null, 'needs_review', salary.reason));
+        continue;
       }
-      value = salary.expectedSalary;
+      value = salary.value;
     }
     if (Array.isArray(value)) value = value.join('\n');
     if (!value) continue;

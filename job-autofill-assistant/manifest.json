@@ -34,6 +34,7 @@
       "matches": ["<all_urls>"],
       "js": [
         "scripts/profile-schema.js",
+        "scripts/fill-feedback.js",
         "scripts/content/profile-catalog.js",
         "scripts/content/core.js",
         "scripts/content/detector.js",

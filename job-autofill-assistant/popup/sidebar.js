@@ -25,7 +25,7 @@ const Sidebar = (() => {
   async function refreshPreference() {
     const version = ++preferenceVersion;
     preferenceKey = '';
-    if (!target?.label || !tab?.url || !/^https?:/.test(tab.url) || target.partyStatus !== undefined) return;
+    if (!target?.label || !tab?.url || !/^https?:/.test(tab.url) || target.partyStatus !== undefined || targetSalary()) return;
     const key = await signature([new URL(tab.url).origin, target.section || '', target.kind, target.label]);
     if (version !== preferenceVersion) return;
     preferenceKey = key;
@@ -118,8 +118,17 @@ const Sidebar = (() => {
     return el(button.closest('#quickResults') ? 'quickBrowseNotice' : 'quickNotice');
   }
 
+  function targetSalary() {
+    return target && resolveSalaryField(currentProfile?.jobIntention, target.label, target.fieldType);
+  }
+
   function recommended(groups) {
     if (!target) return [];
+    const salary = targetSalary();
+    if (salary) {
+      const group = groups.find(g => g.title === '求职意向' && !g.copyOnly);
+      return group && salary.value ? [{...group, items: [{label: target.label, val: String(salary.value), salaryForTarget: true}]}] : [];
+    }
     const labels = [target.label, FIELD_LABELS[target.fieldType]].filter(Boolean).map(fieldName);
     if (target.partyStatus !== undefined) {
       const source = politicalMembership(currentProfile?.basicInfo?.politicalStatus);
@@ -163,7 +172,7 @@ const Sidebar = (() => {
       row.append(value);
     }
     const controls = makeElement('div', '', 'sidebar-value-actions');
-    if (!group.copyOnly && !item.copyOnly) {
+    if (!group.copyOnly && !item.copyOnly && (!targetSalary() || item.salaryForTarget)) {
       const write = makeButton('填入', () => writeValue(item, write, group));
       write.dataset.write = '';
       write.disabled = !target || taskRunning;
@@ -248,7 +257,7 @@ const Sidebar = (() => {
     const candidates = recommended(Object.values(catalog).flat());
     list.replaceChildren(...candidates.map(group => renderRecord(group, false)));
     const key = preferenceKey, pref = key && storedPreferences().find(p => p.key === key);
-    if (pref) {
+    if (pref && !targetSalary()) {
       const box = makeElement('section', '', 'sidebar-record');
       const forget = makeButton('忘记此关联', () => {
         localStorage.setItem(prefStore, JSON.stringify(storedPreferences().filter(p => p.key !== key)));
@@ -268,7 +277,9 @@ const Sidebar = (() => {
       list.prepend(box);
     }
     if (target && !candidates.length) {
-      list.append(makeElement('p', '当前简历没有匹配的资料，可在下方搜索或浏览。', 'sidebar-empty'));
+      list.append(makeElement('p', targetSalary()?.reason === 'salary_unit_unconfirmed'
+        ? '薪资单位或周期未确认，请核对网页要求。下方仍可复制原始资料。'
+        : '当前简历没有匹配的资料，可在下方搜索或浏览。', 'sidebar-empty'));
     }
     list.scrollTop = 0;
   }
@@ -375,10 +386,12 @@ const Sidebar = (() => {
         throw new Error('网页目标或简历资料已变化，请重新预览。');
       }
       const outcome = await sendTabMessage(origin.id, { ...message, action: 'sidePanelApplyEntry', token: preview.token }, 30000);
+      if (!samePage(origin, tab) || selected?.id !== target?.id || sourceRevision !== catalogRevision) return;
       if (outcome?.error) throw new Error(outcome.error);
       notice.textContent = `已填入 ${outcome.filled} 项，${outcome.pending} 项待核对。`;
     } catch (error) {
-      notice.textContent = friendlyTabError(error);
+      if (samePage(origin, tab) && selected?.id === target?.id && sourceRevision === catalogRevision)
+        notice.textContent = friendlyTabError(error);
     } finally {
       if (previewSession === session) previewSession = null;
     }
@@ -402,7 +415,7 @@ const Sidebar = (() => {
         : result?.reason === 'needs-full-date' ? '这个字段需要完整日期。请在「我的简历」补上具体日后重试。'
         : ['value_reset','selection_unconfirmed'].includes(result?.reason) ? '网页没有保留刚填入的值，请手动核对。'
         : result?.reason === 'validation_failed' ? '网页未接受这个值，请检查格式或字数限制。'
-        : '这个字段未能填入。请重新选择字段，或复制后手动填写。';
+        : FILL_REASON_TEXT[result?.reason] || '这个字段未能填入。请重新选择字段，或复制后手动填写。';
       if (result?.filled && preferenceKey && group && (!selected.section || selected.section === group.section)) {
         const key = preferenceKey;
         const remember = makeButton('在本站记住此关联', async () => {
@@ -422,6 +435,7 @@ const Sidebar = (() => {
   function clearResult() {
     lastResult = null;
     diagnostic = null;
+    el('issueNotice').textContent = '';
     el('fillResultCounts').hidden = true;
     el('diagnosticPreview').hidden = true;
     if (el('diagnosticDialog').open) el('diagnosticDialog').close();
@@ -432,43 +446,22 @@ const Sidebar = (() => {
 
   function showDetails(origin, result) {
     if (!samePage(origin, tab)) return;
-    const reasons = { value_reset: '网页清空或改写了刚填入的内容', validation_failed: '网页校验未通过',
-      page_changed_again: '网页仍在增加字段，可增量补填', field_timeout: '等待网页响应超时', user_skipped: '已手动跳过', field_skipped: '已手动跳过',
-      dropdown_not_open: '下拉列表未打开', dropdown_no_match: '列表中没有可确认的匹配选项',
-      target_replaced: '网页重建了此字段，请重新选择', ai_draft_review: 'AI 草稿已写入，请核对内容',
-      ambiguous_alias: '多个简历字段都可能匹配，请选择资料',
-      dropdown_not_opened: '选项列表未打开', dropdown_timeout: '等待选项列表超时',
-      option_list_unavailable: '网页未显示可选列表', option_not_found: '列表中未找到对应选项',
-      option_not_committed: '网页未接受选中的选项', selection_unconfirmed: '网页未确认选择',
-      ambiguous_owner: '无法确认资料属于哪位联系人', unresolved_owner: '无法确认资料属于哪位联系人',
-      ambiguous_date: '无法确认日期所属经历',
-      beisen_text_unconfirmed: '网页没有确认这项文本，请在页面核对',
-      control_replaced: '网页重建了此字段，请核对当前值',
-      date_precision_required: '需要完整日期', record_ambiguous: '无法确认对应条目', unrecognized_field: '字段未识别',
-      range_not_committed: '日期范围未确认', no_profile_value: '简历没有对应资料', low_confidence: '匹配置信度不足',
-      conflicting_highest_education: '多段教育经历同时标为最高全日制学历',
-      document_type_mismatch: '请核对证件类型与号码',
-      region_district_unavailable: '简历中的区县不在网站列表，请核对现行区县',
-      salary_unit_unconfirmed: '请核对金额、币种和年薪单位',
-      manual_confirmation_required: '该声明需要本人确认',
-      dependent_option_unconfirmed: '请先核对本行语种和考试', political_status_unconfirmed: '请先核对网页党派与简历政治面貌',
-      beisen_control_mismatch: '网页未确认与简历匹配的选项',
-      write_failed_or_option_not_found: '控件未接受或未找到匹配选项' };
+    const reasons = FILL_REASON_TEXT;
     const rows = (result.results || []).filter(row => ['needs_review', 'failed'].includes(row.status));
     const mentioned = new Set(rows.map(row => row.label));
     const notes = (result.manualFields || []).filter(note => note && !mentioned.has(note));
     const skipped = rows.filter(row => row.reason === 'user_skipped').length;
     const counts = el('fillResultCounts');
     counts.hidden = false;
-    counts.textContent = [`已填入 ${result.filledCount || 0}`, `保留原值 ${result.skippedCount || 0}`,
+    counts.textContent = [`已填入 ${result.filledCount || 0}`, `原值无需修改 ${result.skippedCount || 0}`,
       `需核对 ${rows.length - skipped}`, skipped ? `手动跳过 ${skipped}` : ''].filter(Boolean).join(' · ');
     const safeKinds = ['select', 'date', 'textarea', 'field'];
     const safeRules = ['sectionAlias','globalAlias','dateHint','extendedExact','patternExact','patternFuzzy','autocomplete','inputType',
       'unresolved_owner','ambiguous_alias','ambiguous_date','userCorrection'];
     const stage = reason => {
       if (['dropdown_not_open','dropdown_not_opened','option_list_unavailable','dropdown_timeout'].includes(reason)) return 'open_list';
-      if (['option_not_found','dropdown_no_match'].includes(reason)) return 'match_option';
-      if (['selection_unconfirmed','value_reset','target_replaced','control_replaced','validation_failed'].includes(reason)) return 'verify';
+      if (['option_not_found','dropdown_no_match','dropdown_ambiguous','virtual_search_incomplete','dropdown_loading_timeout'].includes(reason)) return 'match_option';
+      if (['selection_unconfirmed','value_reset','target_replaced','control_replaced','validation_failed','existing_value_invalid','manual_confirmation_required'].includes(reason)) return 'verify';
       if (['unresolved_owner','record_ambiguous','unrecognized_field','ambiguous_alias','ambiguous_date','low_confidence'].includes(reason)) return 'identify';
       if (reason === 'no_profile_value') return 'source';
       return 'unknown';
@@ -499,6 +492,7 @@ const Sidebar = (() => {
       const actions = makeElement('div', '', 'issue-actions');
       if (row.locatable) for (const [op, title] of [['locate', '定位'], ['quick', '资料速查'], ['retry', '重试此项']]) {
         if (op === 'retry' && !row.retryable) continue;
+        if (op === 'quick' && row.reason === 'manual_confirmation_required') continue;
         const button = makeButton(title, async () => {
           if (taskRunning || !samePage(origin, await getActiveTab())) return;
           button.disabled = true;

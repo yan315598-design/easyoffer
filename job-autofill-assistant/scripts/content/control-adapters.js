@@ -210,17 +210,45 @@ function visibleSelectPanels(el) {
   return [...new Set(panels)].filter(node => !panels.some(other => other !== node && other.contains(node)));
 }
 
-function visibleDropdownRoot(el, previous) {
+function declaredDropdownPanels(el) {
   const tree = controlTree(el);
   const trigger = el.closest('[role="combobox"]') || el;
   const ids = [el, trigger].flatMap(node => ['aria-controls', 'aria-owns'].map(name => node.getAttribute(name) || ''))
     .join(' ').trim().split(/\s+/).filter(Boolean);
+  return { ids, panels: ids.map(id => tree.getElementById?.(id)).filter(Boolean).map(node =>
+    el.closest('.ant-select') && node.closest('.ant-select-dropdown') || node) };
+}
+
+function dropdownOptionsStamp(panel) {
+  const rows = panel.querySelectorAll('[role="option"], .ant-select-item-option, .el-select-dropdown__item, .tec-select-dropdown__item');
+  const sample = [...rows].slice(0, 12);
+  if (rows.length > 12) sample.push(rows[rows.length - 1]);
+  return { first: rows[0], count: rows.length,
+    signature: JSON.stringify(sample.map(row => [row.getAttribute('data-key'), dropdownOptionLabel(row)])) };
+}
+
+function visibleDropdownRoot(el, previous, opening, openedNow) {
+  const trigger = el.closest('[role="combobox"]') || el;
+  const {ids, panels: owned} = declaredDropdownPanels(el);
   if (ids.length) {
-    const owned = ids.map(id => tree.getElementById?.(id)).filter(Boolean).map(node =>
-      el.closest('.ant-select') && node.closest('.ant-select-dropdown') || node);
     const visible = [...new Set(owned)].filter(panel => isElementTrulyVisible(panel) &&
       !panel.matches('.ant-select-dropdown-hidden, .is-hidden, [aria-hidden="true"]'));
-    return visible.length === 1 && claimDropdownPanel(visible[0], el) ? visible[0] : null;
+    if (visible.length !== 1) return null;
+    const panel = visible[0];
+    let reopened = false;
+    if (dropdownPanelOwners.get(panel) !== el) {
+      // A portal already expanded for another trigger is never evidence for this field.
+      const refs = ids.flatMap(id => ['aria-controls', 'aria-owns'].map(attr => '[' + attr + '~="' + CSS.escape(id) + '"]'));
+      if ([...controlTree(el).querySelectorAll(refs.join(','))].some(other =>
+        other !== el && other !== trigger && !other.contains(el) && !trigger.contains(other) &&
+        (other.closest('[role="combobox"]') || other).getAttribute('aria-expanded') === 'true')) return null;
+      if (opening?.has(panel) && !previous?.has(panel) && trigger.getAttribute('aria-expanded') === 'true') {
+        const before = opening.get(panel), now = dropdownOptionsStamp(panel);
+        reopened = !!now.first && (openedNow?.has(panel) || before.first !== now.first ||
+          before.count !== now.count || before.signature !== now.signature);
+      }
+    }
+    return claimDropdownPanel(panel, el, reopened) ? panel : null;
   }
   const shell = el.closest(SMART_FILL_WIDGET_CONTAINER_SELECTOR) || smartWidgetHeuristicShell(el) || trigger;
   const visible = visibleSelectPanels(el);
@@ -230,6 +258,11 @@ function visibleDropdownRoot(el, previous) {
         [node.getAttribute('aria-controls'), node.getAttribute('aria-owns')].join(' ').trim().split(/\s+/).includes(panel.id));
       if (owners.some(node => node !== el && node !== trigger && node !== shell)) return false;
     }
+    // A previous unlinked popup may still mount after its field timed out. A new
+    // asynchronous body portal cannot prove which request it belongs to.
+    const pending = unresolvedDropdownTriggers.get(el.ownerDocument || document);
+    if (pending && pending !== el && !shell.contains(panel) && !openedNow?.has(panel) &&
+        dropdownPanelOwners.get(panel) !== el) return false;
     return shell.contains(panel) || !previous?.has(panel) ||
       (visible.length === 1 && trigger.getAttribute('aria-expanded') === 'true');
   });
@@ -290,42 +323,25 @@ function tecDropdownPanel(el, selector, previous) {
   return candidates.length === 1 && claimDropdownPanel(candidates[0], el) ? candidates[0] : null;
 }
 
-async function findAntVirtualOption(holder, findHit, isCurrent, opts, deadline, ambiguous) {
-  const signature = () => {
-    const items = holder.querySelectorAll('.ant-select-item-option');
-    return `${items[0]?.textContent}|${items[items.length - 1]?.textContent}`;
-  };
-  const end = holder.scrollHeight - holder.clientHeight;
-  const step = Math.max(1, Math.floor(holder.clientHeight * 0.85));
-  let hit = findHit();
-  for (let offset = 0, pass = 0; !hit && Date.now() < deadline && pass < 12 && offset <= end; pass++) {
-    await waitForFillCheckpoint(opts.task);
-    if (opts.signal?.aborted || !isCurrent() || !holder.isConnected || ambiguous()) return null;
-    if (Math.abs(holder.scrollTop - offset) >= 1) {
-      const before = signature();
-      holder.scrollTop = offset;
-      holder.dispatchEvent(new Event('scroll'));
-      await waitFor(() => !isCurrent() || signature() !== before || findHit(),
-        { timeoutMs: Math.min(140, Math.max(0, deadline - Date.now())), observe: holder, signal: opts.signal, task: opts.task });
-      if (ambiguous()) return null;
-      hit = findHit();
-    }
-    if (offset === end) break;
-    offset = Math.min(offset + step, end);
-  }
-  return hit;
-}
-
-// ARIA virtual lists may reuse option nodes while scrolling. Keep the option's logical
-// position, inspect the bounded list, then re-find it before clicking.
-async function findAriaVirtualOption(holder, matchesForPanel, current, opts, deadline) {
+// Inspect every rendered window within a finite budget. A match is safe only after the
+// entire list has been checked and the same logical option has been found again.
+async function findVirtualOption(holder, matches, current, opts, deadline) {
   const scoped = () => holder.isConnected && current() && !opts.signal?.aborted;
   const start = holder.scrollTop;
   const step = Math.max(1, Math.floor(holder.clientHeight * 0.85));
-  const rows = () => [...holder.querySelectorAll('[role="option"]')];
-  const key = option => option.getAttribute('aria-posinset') || option.getAttribute('data-index') ||
-    option.getAttribute('data-key') || option.id ||
-    String(Math.round(option.getBoundingClientRect().top - holder.getBoundingClientRect().top + holder.scrollTop));
+  const rows = () => [...holder.querySelectorAll('.ant-select-item-option, [role="option"]')];
+  const key = option => {
+    for (const attr of ['aria-posinset','data-key','data-value','data-index','id']) {
+      const value = option.getAttribute(attr);
+      if (value) return attr + ':' + value;
+    }
+    // Some lists expose one sticky renderer without indexes. A continuous identical
+    // window is one observation; reappearance after a gap is ambiguous (checked below).
+    for (let node = option; node && node !== holder; node = node.parentElement) {
+      if (getComputedStyle(node).position === 'sticky') return 'sticky:' + dropdownOptionLabel(option);
+    }
+    return 'offset:' + Math.round(option.getBoundingClientRect().top - holder.getBoundingClientRect().top + holder.scrollTop);
+  };
   const signature = () => rows().map(opt => key(opt) + ':' + dropdownOptionLabel(opt)).join('|');
   const move = async offset => {
     if (Math.abs(holder.scrollTop - offset) < 1) return;
@@ -333,39 +349,54 @@ async function findAriaVirtualOption(holder, matchesForPanel, current, opts, dea
     holder.scrollTop = offset;
     holder.dispatchEvent(new Event('scroll'));
     await waitFor(() => !scoped() || signature() !== before,
-      { timeoutMs: Math.max(0, Math.min(75, deadline - Date.now())), observe: holder, task: opts.task, signal: opts.signal });
+      { timeoutMs: Math.max(0, Math.min(55, deadline - Date.now())), pollMs: 16, observe: holder, task: opts.task, signal: opts.signal });
   };
-  let chosen = null, found = null;
+  let chosen = null, found = null, previousHit = false;
   try {
-    for (let offset = 0, pass = 0; pass < 16 && Date.now() < deadline; pass++) {
+    for (let offset = 0, pass = 0; pass < 96 && Date.now() < deadline; pass++) {
       await waitForFillCheckpoint(opts.task);
-      if (!scoped()) return null;
+      if (!scoped()) break;
       await move(offset);
-      if (!scoped()) return null;
-      const hits = matchesForPanel();
-      if (hits.length > 1) return null;
+      if (!scoped() || Date.now() >= deadline) break;
+      const hits = matches();
+      if (hits.length > 1) return { reason: 'dropdown_ambiguous' };
       if (hits.length) {
         const id = key(hits[0]);
-        if (found && found.id !== id) return null;
-        found = { id, offset };
+        if (found && (found.id !== id || (!previousHit && id.startsWith('sticky:')))) return { reason: 'dropdown_ambiguous' };
+        if (!found) found = { id, offset };
       }
+      previousHit = hits.length === 1;
       const end = Math.max(0, holder.scrollHeight - holder.clientHeight);
       if (offset >= end) {
-        if (!found) return null;
+        if (!found) return { reason: 'dropdown_no_match' };
         await move(found.offset);
-        const last = matchesForPanel();
-        chosen = scoped() && last.length === 1 && key(last[0]) === found.id ? last[0] : null;
-        return chosen;
+        const resolve = () => {
+          const last = matches();
+          return scoped() && last.length === 1 && key(last[0]) === found.id ? last[0] : null;
+        };
+        chosen = resolve();
+        return chosen ? {hit: chosen, resolve} : {reason: 'virtual_search_incomplete'};
       }
       offset = Math.min(end, offset + step);
     }
-    return null;
+    return { reason: 'virtual_search_incomplete' };
   } finally {
     if (!chosen && scoped() && holder.scrollTop !== start) {
       holder.scrollTop = start;
       holder.dispatchEvent(new Event('scroll'));
     }
   }
+}
+
+function virtualDropdownHolder(panel) {
+  if (!panel) return null;
+  const ant = panel.querySelector('.rc-virtual-list-holder');
+  if (ant?.clientHeight && ant.scrollHeight > ant.clientHeight && ant.querySelector('.ant-select-item-option')) return ant;
+  const list = panel.matches('[role="listbox"]') ? panel : panel.querySelector('[role="listbox"]');
+  if (!list?.clientHeight || list.scrollHeight <= list.clientHeight) return null;
+  const rows = [...list.querySelectorAll('[role="option"]')];
+  return rows.length && (rows.some(row => Number(row.getAttribute('aria-setsize')) > rows.length) ||
+    rows.reduce((height, row) => height + row.getBoundingClientRect().height, 0) < list.scrollHeight * 0.75) ? list : null;
 }
 
 // 组件下拉写入：有界等待代替固定 180/60ms 盲等。
@@ -409,75 +440,104 @@ async function fillSelectWidget(el, value, options) {
     return writeFailure(el, 'selection_unconfirmed');
   }
   const previousPanels = new Set(visibleSelectPanels(el));
-  const panelForTarget = () => tecTrigger ? tecDropdownPanel(el, '.tec-select__popper', tecPrevious) : visibleDropdownRoot(el, previousPanels);
+  const opening = new Map(declaredDropdownPanels(el).panels.map(panel => [panel, dropdownOptionsStamp(panel)]));
+  const openedNow = new Set();
+  const panelForTarget = () => tecTrigger ? tecDropdownPanel(el, '.tec-select__popper', tecPrevious) : visibleDropdownRoot(el, previousPanels, opening, openedNow);
+  let interrupted = false;
+  const current = () => !interrupted && !signal?.aborted && session.isCurrent() && el.isConnected;
+  const doc = el.ownerDocument || document;
+  const clearOwnQuery = () => {
+    if (!confirmed && searched && search.isConnected && search.value === valStr && !selectedMatches()) {
+      nativeSet(search, HTMLInputElement.prototype, initialSearch);
+      search.dispatchEvent(new InputEvent('input', { bubbles: true }));
+    }
+  };
+  const manualAction = e => {
+    if (!e.isTrusted || interrupted) return;
+    interrupted = true;
+    const path = e.composedPath();
+    // Do not erase text or interfere with a click inside the user's chosen menu.
+    if (!path.includes(wrap) && !path.includes(panelForTarget())) clearOwnQuery();
+  };
+  const busy = () => [search, el, wrap, panelForTarget()].some(node => node &&
+    (node.matches('[aria-busy="true"], .ant-select-loading, .is-loading') ||
+      node.querySelector('[aria-busy="true"], .ant-spin-spinning, [role="progressbar"]')));
   const matchesForPanel = () => {
     if (!session.isCurrent()) return [];
     const panel = panelForTarget();
     const exact = dropdownOptions(el, panel, valStr);
     return exact.length ? exact : dropdownOptions(el, panel, valStr, equals);
   };
-  const findHit = () => {
+  const probe = () => {
+    if (!current()) return {reason: 'selection_unconfirmed'};
+    const panel = panelForTarget();
+    if (!panel || busy()) return null;
     const hits = matchesForPanel();
-    return hits.length === 1 ? hits[0] : null;
+    if (hits.length > 1) return {reason: 'dropdown_ambiguous'};
+    const holder = virtualDropdownHolder(panel);
+    if (holder) return {holder};
+    return hits.length ? {hit: hits[0]} : null;
   };
   let searched = false;
   let confirmed = false;
-  let searchTimeoutMs = openTimeoutMs;
-
+  doc.addEventListener('pointerdown', manualAction, true);
+  doc.addEventListener('keydown', manualAction, true);
   try {
     if (!tecOpen && el.getAttribute('aria-expanded') !== 'true') {
       const trigger = tecTrigger || wrap.querySelector('.el-select__wrapper, .ant-select-selector, .el-input, .rc-select-selector, [class*="selector"], [class*="trigger"]') || el;
       trigger.dispatchEvent(new MouseEvent('mousedown', { bubbles: true }));
       trigger.click();
+      for (const panel of visibleSelectPanels(el)) if (!previousPanels.has(panel)) openedNow.add(panel);
     }
 
-    let hit;
+    let state, slowAnt = false, sawBusy = false;
+    const read = () => { sawBusy ||= busy(); return probe(); };
     if (canSearch) {
-      // Remote comboboxes may mount their portal only after the first input event.
+      // Remote comboboxes may mount their portal only after a query. For virtual
+      // lists, filter by the desired text before checking uniqueness across windows.
       const panel = panelForTarget() || await wait(panelForTarget, Math.min(openTimeoutMs, 100));
-      hit = findHit();
-      if (panel && wrap.matches('.ant-select') && !dropdownOptions(el, panel).length) searchTimeoutMs *= 2;
-    } else {
-      const deadline = Date.now() + openTimeoutMs;
-      const remaining = () => Math.max(0, deadline - Date.now());
-      const panel = panelForTarget() || await wait(panelForTarget, remaining());
-      if (!panel) return writeFailure(el, 'dropdown_not_open');
-      const ready = () => {
-        const matches = matchesForPanel();
-        if (matches.length > 1) return { ambiguous: true };
-        const ant = panel.querySelector('.rc-virtual-list-holder');
-        if (ant?.clientHeight && ant.scrollHeight > ant.clientHeight) return { ant };
-        const list = panel.matches('[role="listbox"]') ? panel : panel.querySelector('[role="listbox"]');
-        if (list?.clientHeight && list.scrollHeight > list.clientHeight && list.querySelector('[role="option"]')) {
-          const rows = [...list.querySelectorAll('[role="option"]')];
-          // Ordinary overflow lists already have every option in DOM.
-          const virtual = rows.some(row => Number(row.getAttribute('aria-setsize')) > rows.length) ||
-            rows.reduce((height, row) => height + row.getBoundingClientRect().height, 0) < list.scrollHeight * 0.75;
-          if (virtual) return { list };
-        }
-        return matches.length === 1 && { hit: matches[0] };
-      };
-      const readyState = ready() || await wait(ready, remaining());
-      if (!readyState || readyState.ambiguous) return writeFailure(el, 'dropdown_no_match');
-      // The open deadline measures menu mounting, not navigation through an already mounted virtual list.
-      const scrollDeadline = Date.now() + Math.min(1600, Math.max(650, openTimeoutMs));
-      hit = readyState.ant ? await findAntVirtualOption(readyState.ant, findHit, session.isCurrent, opts, scrollDeadline, () => matchesForPanel().length > 1) :
-        readyState.list ? await findAriaVirtualOption(readyState.list, matchesForPanel, session.isCurrent, opts, scrollDeadline) :
-        readyState.hit;
-      if (!hit) return writeFailure(el, 'dropdown_no_match');
+      state = read();
+      slowAnt = panel && wrap.matches('.ant-select') && !dropdownOptions(el, panel).length;
+      if (!state || state.holder) {
+        await waitForFillCheckpoint(opts.task);
+        if (!current()) return false;
+        search.focus({ preventScroll: true });
+        nativeSet(search, HTMLInputElement.prototype, valStr);
+        search.dispatchEvent(new InputEvent('input', { bubbles: true, data: valStr }));
+        searched = true;
+        state = null;
+      }
     }
-    if (!hit && canSearch) {
-      await waitForFillCheckpoint(opts.task);
-      if (signal?.aborted || !session.isCurrent()) return false;
-      search.focus({ preventScroll: true });
-      nativeSet(search, HTMLInputElement.prototype, valStr);
-      search.dispatchEvent(new InputEvent('input', { bubbles: true, data: valStr }));
-      searched = true;
+    state ||= await wait(read, openTimeoutMs);
+    if (!state && current() && (busy() || slowAnt)) {
+      // Allow a single extension for a loading signal associated with this control.
+      state = await wait(read, Math.min(1800, openTimeoutMs));
     }
-    hit ||= await wait(findHit, searchTimeoutMs);
+    if (!state) {
+      const panel = panelForTarget();
+      return writeFailure(el, busy() || (sawBusy && !panel) ? 'dropdown_loading_timeout' :
+        panel ? 'dropdown_no_match' : 'dropdown_not_open');
+    }
+    if (state.holder) {
+      const holder = state.holder;
+      const deadline = Date.now() + Math.max(800, Math.min(2400, openTimeoutMs * 2));
+      state = await findVirtualOption(holder, matchesForPanel, () => current() && panelForTarget()?.contains(holder), opts, deadline);
+    }
+    if (state.reason) return writeFailure(el, state.reason);
+    let hit = state.hit;
     if (hit) {
       await waitForFillCheckpoint(opts.task);
-      if (!signal?.aborted && session.isCurrent() && hit.isConnected) {
+      // A native scroll notification can repaint a row after our synthetic scroll
+      // and before this checkpoint. Resolve its logical identity once more at click time.
+      if (state.resolve) {
+        hit = state.resolve();
+        if (!hit) return writeFailure(el, 'virtual_search_incomplete');
+      } else {
+        const refreshed = matchesForPanel();
+        if (refreshed.length !== 1) return writeFailure(el, refreshed.length ? 'dropdown_ambiguous' : 'selection_unconfirmed');
+        hit = refreshed[0];
+      }
+      if (current() && hit.isConnected && panelForTarget()?.contains(hit)) {
         const before = search?.value;
         let changed = false;
         const onChange = () => { changed = true; };
@@ -485,7 +545,7 @@ async function fillSelectWidget(el, value, options) {
         try {
           hit.click();
           confirmed = !!await wait(() => {
-            if (!session.isCurrent() || !el.isConnected) return false;
+            if (!current()) return false;
             if (selectedMatches()) return true;
             // Query text alone does not prove that the site selected an option.
             if (search && equals(search.value, valStr) && (search.value !== before || changed ||
@@ -505,11 +565,14 @@ async function fillSelectWidget(el, value, options) {
     if (error?.name === 'AbortError') throw error;
     return false;
   } finally {
-    if (session.isCurrent()) {
-      if (!confirmed && searched && search.isConnected && search.value === valStr) {
-        nativeSet(search, HTMLInputElement.prototype, initialSearch);
-        search.dispatchEvent(new InputEvent('input', { bubbles: true }));
-      }
+    doc.removeEventListener('pointerdown', manualAction, true);
+    doc.removeEventListener('keydown', manualAction, true);
+    if (!confirmed && !declaredDropdownPanels(el).ids.length && !panelForTarget()) {
+      const pending = unresolvedDropdownTriggers.get(doc);
+      unresolvedDropdownTriggers.set(doc, pending && pending !== el ? true : el);
+    }
+    if (session.isCurrent() && !interrupted) {
+      clearOwnQuery();
       if (el.getAttribute('aria-expanded') === 'true' || panelForTarget()) {
         if (typeof KeyboardEvent === 'function') el.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', bubbles: true }));
         if (panelForTarget()) closeControlDropdown(el);

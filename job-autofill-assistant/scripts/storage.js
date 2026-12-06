@@ -88,7 +88,8 @@ class StorageManager {
         expectedPosition: '',  // 期望岗位 (如: 前端开发工程师)
         expectedSalary: '',    // 期望薪资
         availableDate: '',     // 到岗时间 (如: 随时到岗, 2026年7月)
-        referralCode: '',      // 内推码 / 推荐人
+        referralCode: '',      // 内推码。旧资料仍保留原始值。
+        referrerName: '',
         recruitSource: '',     // 招聘渠道 (如: 校招官网, 内推, 牛客网, 同学推荐)
         willingToTravel: ''    // 是否愿意出差/驻外 (愿意, 不愿意, 视情况而定)
       },

@@ -6,13 +6,25 @@
 // ============================================================================
 
 'use strict';
-function askAi(prompt, systemPrompt, maxTokens) {
-  return runtimeSend({
-    action: 'aiGenerate',
-    prompt,
-    systemPrompt,
-    maxTokens: maxTokens || 2000
-  }, 90000);
+// Release the caller even when a provider takes a long time to acknowledge cancellation.
+function askAi(prompt, systemPrompt, maxTokens, signal) {
+  throwIfFillCancelled(signal);
+  const requestId = globalThis.crypto?.randomUUID?.() || (String(Date.now()) + '-' + Math.random());
+  const request = { action:'aiGenerate', requestId, prompt, systemPrompt, maxTokens:maxTokens || 2000 };
+  if (!signal) return runtimeSend(request, 90000);
+  return new Promise((resolve, reject) => {
+    const abort = () => {
+      void runtimeSend({ action:'cancelAiGenerate', requestId }, 3000);
+      const error = new Error('AI 助填已取消');
+      error.name = 'AbortError';
+      reject(error);
+    };
+    signal.addEventListener('abort', abort, {once:true});
+    runtimeSend(request, 90000).then(reply => {
+      if (reply?.error === 'timeout') void runtimeSend({action:'cancelAiGenerate',requestId}, 3000);
+      if (!signal.aborted) resolve(reply);
+    },reject).finally(() => signal.removeEventListener('abort', abort));
+  });
 }
 
 function showAiProgress(text) {
@@ -53,21 +65,9 @@ function hideAiProgress() {
 }
 
 function smartFillSystemPrompt() {
-  return [
-    '你是网申表单的字段匹配助手，任务是判断每个表单字段应该填什么值。',
-    '硬性规则：',
-    '1. 只输出严格的 JSON 数组，不要 markdown 代码块、不要任何解释文字，格式：[{"position":字段序号,"value":"要填的值"}]',
-    '2. 只能使用【候选人资料】中出现过的信息；资料里没有对应内容的字段绝不能出现在结果里，禁止虚构、推断或补全',
-    '3. options 不为空的字段是下拉框，value 必须从选项原文中原样选择，一个字都不能改',
-    '4. 日期类字段按 placeholder/maxLength 暗示的格式输出（如 2024-06 或 2024-06-30），没有提示时用 YYYY-MM',
-    '5. value 必须简短、可直接填入输入框，不带单位说明、引号或多余文字',
-    '6. widgetSelect: true 的字段是组件下拉框（选项未展开收集），value 必须填选项的常见原文，如政治面貌填"共青团员"、省份按选项习惯填"广东省"或"广东"',
-    '7. cascadeGroup 相同的多个字段是同一组级联下拉（如 省/市/区）：只对 level=1 的字段返回一项，value 用数组按层级给出各级选项原文，例如 {"position":12,"value":["广东省","潮州市"]}；数组长度等于层级数，不要为 level>1 的字段单独返回',
-    '8. 标注为「xxx·类型」和「xxx·内容」的字段是同一行拆开的组合控件：「xxx·类型」填类型下拉的选项原文（如"身份证"），「xxx·内容」填对应的值本身（如证件号码、账号）'
-  ].join('\n');
+  return '判断网页字段对应哪一项简历资料。只从该题 candidates 中选择 path；仅输出 JSON 数组 [{"position":0,"ref":"资料路径"}]。无法唯一确认时跳过。不要输出资料原文或生成答案。';
 }
-
-// AI 智能补填主流程：收集未填字段 → 资料摘要 → 分批让 AI 匹配 → 校验后写入
+// AI 智能补填主流程：收集空白字段 → 按记录创建候选路径 → 分批匹配 → 本地取值并验证
 async function aiSmartFill(profile, settings, options) {
   profile = profileForFilling(profile);
   const opts = options || {};
@@ -78,7 +78,8 @@ async function aiSmartFill(profile, settings, options) {
 
   let fields = collectSmartFillFields();
   for (const ref of fields) attachSmartFillSourceContext(ref, profile);
-  fields = fields.filter(ref => !ref.allowedSources.length || !!ref.sourceText);
+  fields = fields.filter(ref => ref.aiCatalog?.size);
+  const clean = aiTextFilter(profile);
   if (fields.length === 0) {
     if (typeof appLog !== 'undefined') appLog.info('content', 'ai.smart_fill', '没有需要 AI 智能补填的字段');
     return result;
@@ -93,17 +94,10 @@ async function aiSmartFill(profile, settings, options) {
     await waitForFillCheckpoint(task);
     showAiProgress(`AI 智能匹配 第${i + 1}批/共${batches.length}批（共 ${fields.length} 个字段）…`);
 
-    const payload = batches[i].map(smartFillFieldPayload);
-    const allowedSections = new Set(batches[i].flatMap(ref => ref.allowedSources || []));
-    const digest = buildSmartFillProfileDigest(profile, allowedSections);
-    const userPrompt =
-      `【候选人资料】\n${digest}\n\n` +
-      `【待填字段】\n${JSON.stringify(payload)}\n\n` +
-      '请对照资料逐个判断：资料中有明确对应值的字段才输出，严格按 [{"position":字段序号,"value":"要填的值"}] 的 JSON 数组返回；资料中没有对应信息的字段不要出现在结果里。字段的 sectionKind/entryIndex/allowedSources 是硬性来源限制，不得从其他模块或其他经历取值。';
-
+    const userPrompt = JSON.stringify(batches[i].map(ref => aiMappingPayload(ref, clean)));
     let aiRes = null;
     try {
-      aiRes = await askAi(userPrompt, smartFillSystemPrompt(), 3000);
+      aiRes = await askAi(userPrompt, smartFillSystemPrompt(), 3000, signal);
     } catch (err) {
       if (err?.name === 'AbortError') throw err;
       if (typeof appLog !== 'undefined') appLog.error('content', 'ai.smart_fill_error', `第 ${i + 1} 批 AI 调用异常`, err?.message || String(err));
@@ -117,7 +111,7 @@ async function aiSmartFill(profile, settings, options) {
       const items = parseSmartFillAiJson(aiRes.text);
       if (!items) {
         if (typeof appLog !== 'undefined') {
-          appLog.warn('content', 'ai.smart_fill_parse', `第 ${i + 1} 批返回的不是合法 JSON`, { text: String(aiRes.text).slice(0, 200) });
+          appLog.warn('content', 'ai.smart_fill_parse', `第 ${i + 1} 批返回的不是合法 JSON`, { length: String(aiRes.text).length });
         }
       } else {
           const filledLabels = [];
@@ -230,7 +224,7 @@ async function aiStepByStepFill(profile) {
 
     const posName = detectPositionName(profile);
     const compName = detectCompanyName();
-    const resumeContext = JSON.stringify(slimResumeContext(profile));
+    const clean = aiTextFilter(profile);
     let aiFilledCount = 0;
     let manualAnswerCount = 0;
 
@@ -321,18 +315,16 @@ async function aiStepByStepFill(profile) {
 4. 真诚专业，避免空洞表态`;
       }
 
-      const fieldResumeContext = structuredContext.item
-        ? JSON.stringify({ 对应经历类型: structuredContext.kind, 对应经历: structuredContext.context }, null, 2)
-        : resumeContext;
+      const fieldResumeContext = JSON.stringify(aiDraftContext(profile, labelText, structuredContext, clean));
       const groundingRule = structuredContext.item
-        ? `【重要】本字段明确属于「${structuredContext.title}」。只能使用下面这一段对应经历，严禁引用其他项目或工作，严禁补充原材料中不存在的公司、岗位、职责或成果。\n`
+        ? `【重要】本字段已在本地绑定到唯一对应经历。只能使用下面这一段对应经历，严禁引用其他项目或工作，严禁补充原材料中不存在的公司、岗位、职责或成果。\n`
         : '【重要】严格依据简历作答，不得虚构简历中不存在的经历、公司、岗位或成果。\n';
 
       const formatRequirement = (fieldRef.fieldType === 'projectResponsibilities' || fieldRef.fieldType === 'workDescription' || /职责|负责/i.test(labelText))
         ? '\n【输出格式】每条职责单独一行，以"●"或"•"开头，格式：● 动词+具体工作+技术方案+量化成果'
         : '\n【输出格式】流畅的段落文本，自然分段，不要使用列表符号';
 
-      const userPrompt =
+      const userPrompt = clean(
         `【任务】填写网申开放题\n` +
         '【资料不足】若简历没有题目要求的事实（如游戏经历、语言熟练度排序），只返回 [[NEEDS_USER_INPUT]]。不得把未提及写成“没有”，不得推断个人偏好或编造时长。能部分回答的题目只写已知事实。\n' +
         `【应聘岗位】${compName} - ${posName}\n` +
@@ -343,7 +335,7 @@ async function aiStepByStepFill(profile) {
         `【作答要求】\n${taskInstruction}\n` +
         formatRequirement + '\n' +
         `【可用简历材料】\n${fieldResumeContext}\n\n` +
-        `请严格按照上述要求作答，只输出填入输入框的正文内容。`;
+        `请严格按照上述要求作答，只输出填入输入框的正文内容。`, 7400);
 
       const systemPrompt = `你是一个专业的网申填写助手。
 核心要求：
@@ -355,7 +347,7 @@ async function aiStepByStepFill(profile) {
 6. 输出要简洁专业，符合技术岗位招聘的表达习惯`;
 
       try {
-        const aiRes = await askAi(userPrompt, systemPrompt, 2000);
+        const aiRes = await askAi(userPrompt, systemPrompt, 2000, task.controller.signal);
         throwIfFillCancelled(task.controller.signal);
         if (aiRes && aiRes.success && aiRes.text) {
           const answer = aiRes.text.trim().replace(/^```[\s\S]*?\n|```$/g, '').trim();
@@ -366,7 +358,7 @@ async function aiStepByStepFill(profile) {
           }
           if (answer) {
             const qualityCheck = checkAnswerQuality(answer, fieldRef.fieldType, labelText);
-            const writeResult = await writeAndVerifyAiAnswer(fieldRef, answer);
+            const writeResult = await writeAndVerifyAiAnswer(fieldRef, answer, task.controller.signal);
             if (writeResult.success) {
               aiFilledCount++;
               writes.set(writeResult.field,{value:writeResult.value,draft:true});
@@ -377,7 +369,7 @@ async function aiStepByStepFill(profile) {
                   ? `AI 已写入题目: ${labelText}`
                   : `AI 已写入题目: ${labelText}（质量评分: ${qualityCheck.score}/100）`;
                 appLog[logLevel]('content', 'ai.step_fill', logMessage, {
-                  answer: answer.slice(0, 500),
+
                   writtenLength: writeResult.value.length,
                   matchedExperience: structuredContext.title || null,
                   qualityScore: qualityCheck.score,
@@ -386,7 +378,7 @@ async function aiStepByStepFill(profile) {
               }
             } else if (typeof appLog !== 'undefined') {
               appLog.warn('content', 'ai.step_fill_miss', `已生成但未能写入: ${labelText}`, {
-                answer: answer.slice(0, 200),
+
                 reason: writeResult.reason
               });
             }

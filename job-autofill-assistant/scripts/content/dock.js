@@ -313,7 +313,8 @@ function resolveFillTarget(el) {
 
 // 填入目标的显示 label：就近 label → placeholder → name → 占位名
 function fillTargetLabelOf(el) {
-  return getClosestLabelText(el) || el.placeholder || el.getAttribute('placeholder') || el.getAttribute('name') || '未命名字段';
+  const label = getClosestLabelText(el) || el.placeholder || el.getAttribute('placeholder') || el.getAttribute('name') || '未命名字段';
+  return salaryLabelWithUnit(el, label);
 }
 
 // focusin 时设置填入目标；不合格元素（含抽屉/Dock 自身）返回 false 且不打断既有目标
@@ -407,7 +408,16 @@ async function doApplyCopyItem(text, label, chip) {
   let copyPromise;
   try { copyPromise = Promise.resolve(navigator.clipboard.writeText(text)).then(() => true, () => false); }
   catch { copyPromise = Promise.resolve(false); }
-  const fillRes = await fillTargetWithCopyValue(text);
+  const target = lastFillTarget?.el;
+  const salary = target && resolveSalaryField(currentActiveProfile?.jobIntention, fillTargetLabelOf(target), matchFieldType(target));
+  // In the legacy drawer a click copies and writes at once. Preserve copying, but write an
+  // amount only if the user actually picked the matching pay field and its units are known.
+  const salaryKey = /当前|目前|current/i.test(lastFillTarget?.label || '') ? /当前|目前|current/i : /期望|预期|expected/i;
+  const payField = /薪资|薪酬|年薪|月薪|工资|待遇|salary/i;
+  const period = /月薪/.test(label) ? /月薪|\/月|monthly/i : /年薪/.test(label) ? /年薪|\/年|annual/i : null;
+  const fillRes = salary && !(salary.value && salaryKey.test(label) && payField.test(label) && !/单位|周期|币种/.test(label) &&
+      (!period || period.test(lastFillTarget?.label || '')))
+    ? {filled:false, reason:'salary-copy-only'} : await fillTargetWithCopyValue(salary ? salary.value : text);
   const copyOk = await copyPromise;
   if (fillRes.filled) {
     showNotification(copyOk ? `已填入：${label}` : `已填入：${label}（复制失败，可手动复制）`, 'success');
@@ -418,6 +428,8 @@ async function doApplyCopyItem(text, label, chip) {
   } else if (fillRes.reason === 'write-fail' || fillRes.reason === 'write-error') {
     if (copyOk) showNotification('未能写入（可能是下拉选项不匹配），值已复制，可 Ctrl+V', 'info');
     else showNotification('未能写入，且复制失败，请重试', 'error');
+  } else if (fillRes.reason === 'salary-copy-only') {
+    showNotification(copyOk ? '已复制，未写入。请核对薪资字段、币种、周期和单位。' : '未复制或写入。请核对薪资信息。', 'info');
   } else if (copyOk) {
     showNotification(`已复制 ${label}`, 'success');
   } else {
@@ -440,8 +452,15 @@ function bindFillTargetEvents(doc) {
   fillTargetDocuments.add(doc);
   const track = event => {
     const connected = globalThis.__CAPYBARA_CONTENT_MAIN_STATE__?.sidePanelPorts?.size;
-    if (connected && activeFillTask?.running) return;
     let field = event.composedPath?.()[0] || event.target;
+    if (connected && activeFillTask?.running) {
+      if (activeFillTask.kind !== 'quick-entry') return;
+      // Dropdown adapters may focus their own editor. Keep the target chosen by
+      // the user, but allow another field to be selected while row writes settle.
+      const writing = activeFillTask.quickWriteTarget;
+      const widget = writing?.closest?.(QUICK_FIELD_SHELL);
+      if (event.type === 'focusin' && (field === writing || writing?.contains?.(field) || widget?.contains(field))) return;
+    }
     if (field.closest?.('.constant-main-selector-container, .phoenix-selectList')) return;
     const shell = field.closest?.(QUICK_FIELD_SHELL);
     if (shell && !field.matches('input, textarea, select')) {
@@ -733,12 +752,12 @@ function createAiCopilotDrawer(theme) {
     submitBtn.innerHTML = '<span class="tool-icon">⏳</span><span>AI 正在深度思考生成中...</span>';
     resultBox.style.display = 'none';
 
-    const resumeBrief = JSON.stringify(slimResumeContext(currentActiveProfile || {}));
+    const resumeBrief = JSON.stringify(aiDraftContext(currentActiveProfile || {},prompt));
     const systemPrompt = `你是秋招求职顾问。根据简历回答，只输出正文，不要前缀。\n简历：${resumeBrief}`;
 
     chrome.runtime.sendMessage({
       action: 'aiGenerate',
-      prompt,
+      prompt: aiTextFilter(currentActiveProfile || {})(prompt, 2000),
       systemPrompt,
       maxTokens: 2000
     }, (res) => {

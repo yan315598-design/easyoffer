@@ -7,7 +7,7 @@
 
 'use strict';
 function isOpenQuestionField(el) {
-  if (isProtectedQuestion(getClosestLabelText(el)) || /是否|国籍|身份|籍贯|生源|户籍|婚姻|政治|健康|家庭|亲属|薪资|调剂|县级|意愿|偏好|游戏经历|编程语言|爱好|特长/.test(getClosestLabelText(el))) return false;
+  if (aiHumanField(getClosestLabelText(el)) || /是否|国籍|身份|籍贯|生源|户籍|婚姻|政治|健康|家庭|亲属|薪资|调剂|县级|意愿|偏好|游戏经历|编程语言|爱好|特长/.test(getClosestLabelText(el))) return false;
   if (isBeisenForm() || isXhsForm()) return false; // 此类表单包含个人声明；仅使用资料的确定性分区映射。
   if (isSelectWidget(el) || isYearControl(el) || isMonthControl(el)) return false;
   if (el.closest('.ant-select, .el-select, .rc-select')) return false;
@@ -84,7 +84,8 @@ function snapshotAiQuestionFields() {
     const nameOrdinal = nameCounts.get(nameKey) || 0;
     nameCounts.set(nameKey, nameOrdinal + 1);
 
-    if (fieldHasValue(el)) return null;
+    const label = getClosestLabelText(el) || el.placeholder || '开放问答题';
+    if (fieldHasValue(el) || aiHumanField(label, fieldType)) return null;
 
     return {
       element: el,
@@ -98,7 +99,7 @@ function snapshotAiQuestionFields() {
       fieldType,
       sectionKind,
       experienceIndex: experienceIndexForField(el, sectionKind),
-      label: getClosestLabelText(el) || el.placeholder || '开放问答题',
+      label,
       placeholder: el.placeholder || '',
       maxLength: el.getAttribute('maxlength') || ''
     };
@@ -189,6 +190,7 @@ function resolveStructuredResumeContext(profile, ref, liveField) {
     required: true,
     item,
     kind,
+    sourceText,
     title: kind === 'project' ? item.name : [item.company, item.position].filter(Boolean).join(' / '),
     context: kind === 'project'
       ? { name: item.name, role: item.role, description: parts.description, responsibilities: parts.responsibilities, achievements: parts.achievements, techStack: parts.techStack }
@@ -196,8 +198,9 @@ function resolveStructuredResumeContext(profile, ref, liveField) {
   };
 }
 
-async function writeAndVerifyAiAnswer(ref, answer) {
+async function writeAndVerifyAiAnswer(ref, answer, signal) {
   for (let attempt = 0; attempt < 2; attempt++) {
+    throwIfFillCancelled(signal);
     const liveField = resolveAiQuestionField(ref);
     if (!liveField) return { success: false, reason: '字段已被页面重建且无法重新定位' };
     if (fieldHasValue(liveField)) {
@@ -205,7 +208,7 @@ async function writeAndVerifyAiAnswer(ref, answer) {
     }
 
     const box = writableBox(liveField) || liveField;
-    const ok = await fillField(box, answer);
+    const ok = await fillField(box, answer, {signal});
     if (ok) {
       try { box.blur(); } catch {}
     }
@@ -267,31 +270,63 @@ function checkAnswerQuality(answer, fieldType, labelText) {
   };
 }
 
-function slimResumeContext(profile) {
-  return {
-    name: profile.basicInfo?.fullName,
-    school: profile.education?.[0]?.school,
-    major: profile.education?.[0]?.major,
-    degree: profile.education?.[0]?.degree,
-    skills: profile.skills?.skills || profile.skills,
-    advantage: profile.skillAdvantage || profile.skills?.advantage,
-    intro: profile.introTemplates?.default || profile.skills?.intro,
-    projects: (profile.projects || []).slice(0, 3).map((p) => ({
-      name: p.name,
-      role: p.role,
-      techStack: p.techStack,
-      description: (p.description || '').slice(0, 500),
-      responsibilities: (p.responsibilities || '').slice(0, 600),
-      achievements: (p.achievements || '').slice(0, 300)
-    })),
-    workExperience: (profile.workExperience || []).slice(0, 2).map((w) => ({
-      company: w.company,
-      position: w.position,
-      description: (w.description || '').slice(0, 500),
-      achievements: (w.achievements || '').slice(0, 300)
-    })),
-    awards: profile.awards
+// Only schema names leave the browser in a mapping request. Raw values live in
+// per-field maps and are never resolved by evaluating a model-provided path.
+function aiTextFilter(profile) {
+  const privateValues = new Set();
+  const add = (v) => {
+    if ((typeof v === 'string' || typeof v === 'number') && String(v).trim().length >= 2) privateValues.add(String(v).trim());
   };
+  for (const [k,v] of Object.entries(profile?.basicInfo || {})) {
+    if (/name|phone|email|idcard|address|emergency|health|blood|religion|marital|political|national|ethnic|birth|wechat|permanentResidence|qq|street|height|weight|zipCode/i.test(k)) add(v);
+  }
+  for (const [k,v] of Object.entries(profile?.jobIntention || {})) {
+    if (/salary|refer|income|compensation/i.test(k)) add(v);
+  }
+  for (const row of Array.isArray(profile?.familyMembers) ? profile.familyMembers : [profile?.familyMembers]) {
+    if (row) for (const v of Object.values(row)) add(v);
+  }
+  for (const section of ['education','workExperience','projects','certificates']) {
+    for (const row of Array.isArray(profile?.[section]) ? profile[section] : [profile?.[section]]) {
+      for (const [k,v] of Object.entries(row || {})) if (/reference|counselor|advisor|phone|email|number|studentId|^code$/i.test(k)) add(v);
+    }
+  }
+  const values = [...privateValues].sort((a,b) => b.length-a.length);
+  return (value, limit = 120) => {
+    let text = String(value ?? '').replace(/https?:\/\/\S+|[\w.+-]+@[\w.-]+\.[a-z]{2,}|\b\d{17}[\dXx]\b|(?:\+?86[- ]?)?1[3-9]\d{9}\b/gi, '【已隐藏】');
+    for (const v of values) if (text.includes(v)) text = text.split(v).join('【已隐藏】');
+    return text.slice(0,limit);
+  };
+}
+
+function aiDraftContext(profile, question, structured, clean = aiTextFilter(profile)) {
+  const result = {};
+  const add = (k, v) => {
+    if (typeof v === 'string' && v.trim()) result[k] = clean(v, 800);
+  };
+  if (structured?.item) {
+    const ctx = structured.context;
+    add('role', ctx.role || ctx.position);
+    add('source', structured.sourceText);
+    return result;
+  }
+  const topics = {careerGoal:/规划|目标|前景|career|计划/i, selfEvaluation:/评价|介绍|优势|自荐|招呼|动机|申请|匹配/i,
+    strengthsWeaknesses:/优[势点]|缺点|不足|长短处/i, hobbies:/爱好|兴趣/i, aiTools:/AI工具/i, programmingLanguages:/编程语言/i};
+  for (const [key, pattern] of Object.entries(topics)) if (pattern.test(question)) add(key,profile?.commonAnswers?.[key]);
+  if (/岗位|求职|规划|目标|动机|应聘|自荐|招呼|申请|career/i.test(question)) add('目标岗位',profile?.jobIntention?.expectedPosition);
+  if (/职业|岗位|专业|技能|优势|介绍|自荐|招呼|career/i.test(question)) {
+    const names = profileSkillEntries(profile || {}).map(item => item.name).filter(Boolean).slice(0,8);
+    add('相关技能',names.join('、'));
+    const edu = (profile?.education || []).find(item=>item?.major);
+    add('专业', edu?.major);
+  }
+  if (/项目|工作|实习/.test(question)) {
+    // A generic question has no row binding. Use a single relevant entry only.
+    const kind = /项目/.test(question) ? 'projects' : 'workExperience';
+    const items = profile?.[kind];
+    if (Array.isArray(items) && items.length === 1) add('相关经历', items[0]?.achievements || items[0]?.description || items[0]?.responsibilities);
+  }
+  return result;
 }
 
 // 归一化文本用于模糊比对：去所有空白、全角转半角、统一小写
@@ -564,32 +599,6 @@ function resolveSmartFillField(ref) {
   return accept(fields[ref.position]);
 }
 
-// 发给 AI 的字段描述（下拉选项超过 40 个时截断并标注；组件下拉/级联组/组合控件附上标记）
-function smartFillFieldPayload(ref) {
-  const payload = { position: ref.position, label: ref.label, tagName: ref.tagName.toLowerCase() };
-  if (ref.name) payload.name = ref.name;
-  if (ref.type) payload.type = ref.type;
-  if (ref.placeholder) payload.placeholder = ref.placeholder;
-  if (ref.maxLength) payload.maxLength = ref.maxLength;
-  if (ref.sectionKind) payload.sectionKind = ref.sectionKind;
-  if (Number.isFinite(ref.entryIndex)) payload.entryIndex = ref.entryIndex;
-  if (Array.isArray(ref.allowedSources)) payload.allowedSources = ref.allowedSources;
-  if (Array.isArray(ref.options)) {
-    payload.options = ref.options.slice(0, SMART_FILL_MAX_OPTIONS);
-    if (ref.options.length > SMART_FILL_MAX_OPTIONS) payload.optionsTruncated = true;
-  }
-  if (ref.kind === 'widget-select') {
-    payload.widgetSelect = true;
-    if (ref.currentValue) payload.currentValue = ref.currentValue;
-  }
-  if (ref.cascadeGroupId) {
-    payload.cascadeGroup = ref.cascadeGroupId;
-    payload.level = ref.cascadeIndex + 1;
-    if (ref.cascadeIndex === 0) payload.cascadeLevels = ref.cascadeLevels;
-  }
-  return payload;
-}
-
 var SMART_FILL_SECTION_SOURCES = {
   edu: ['education'], work: ['workExperience'], project: ['projects'], award: ['awards'],
   certificate: ['certificates'], family: ['familyMembers'], paper: ['papers'], patent: ['patents'],
@@ -601,11 +610,18 @@ function attachSmartFillSourceContext(ref, profile) {
   const detectedType = detectField(ref.el)?.fieldType;
   const inferred = !ref.sectionKind && Object.values(REPEAT_KINDS).find(([section]) =>
     Array.isArray(profile?.[section]) && profile[section].length > 1 && repeatFieldKey(section, detectedType));
-  const allowed = SMART_FILL_SECTION_SOURCES[ref.sectionKind] || (inferred ? [inferred[0]] : []);
+  const label = hintKey(ref.label || '');
+  const basicKey = Object.keys(profile?.basicInfo || {}).find(key => label === hintKey(resolveFieldLabel('basicInfo',key)));
+  const simple = detectedType && Object.hasOwn(profile.basicInfo || {},detectedType) || basicKey ||
+    /证件号|身份证|籍贯/.test(label) ? 'basicInfo' :
+    detectedType && Object.hasOwn(profile.jobIntention || {},detectedType) ? 'jobIntention' : '';
+  const explicit = ref.el?.closest?.('[data-profile-section]')?.getAttribute('data-profile-section');
+  const explicitSource = ['basicInfo','jobIntention','commonAnswers'].includes(explicit) ? [explicit] : null;
+  const allowed = explicitSource || SMART_FILL_SECTION_SOURCES[ref.sectionKind] || (inferred ? [inferred[0]] : simple ? [simple] : []);
   ref.allowedSources = allowed;
   let source = null;
   if (!allowed.length) {
-    source = typeof profileWithoutFiles === 'function' ? profileWithoutFiles(profile) : profile;
+    source = null;
   } else if (ref.sectionKind === 'language') {
     const type = detectField(ref.el)?.fieldType;
     if ([...LEGACY_LANGUAGE_SCORES, 'otherLanguages'].includes(type)) {
@@ -619,7 +635,9 @@ function attachSmartFillSourceContext(ref, profile) {
     const section = allowed[0];
     let entry;
     if (profile[section]?.length > 1 && !isOfferLinkResumeForm() && !isMokaForm() && !isXhsForm() && !isBeisenForm()) {
-      const [kind, [,anchor,identity]] = Object.entries(REPEAT_KINDS).find(([,definition]) => definition[0] === section);
+      const def = Object.entries(REPEAT_KINDS).find(([,definition]) => definition[0] === section);
+      if (!def) { ref.aiCatalog = new Map(); return false; }
+      const [kind, [,anchor,identity]] = def;
       const module = repeatModules().find(item => item.section === section && item.root.contains(ref.el)) ||
         { kind, section, anchor, identity, root:ref.el.closest('section,fieldset,form,[role="group"]') || ref.el.getRootNode(), label:'' };
       const {rows} = repeatRows(module);
@@ -630,8 +648,82 @@ function attachSmartFillSourceContext(ref, profile) {
   } else {
     source = { [allowed[0]]: profile?.[allowed[0]] };
   }
-  ref.sourceText = source ? JSON.stringify(source) : '';
-  return !!ref.sourceText;
+  const section = source && Object.keys(source)[0];
+  const record = section ? source[section] : null;
+  const entry = Array.isArray(record) ? record[0] : record;
+  assignAiCatalog(ref, section, entry);
+  // Recheck the row after awaiting the provider. A framework may rebuild or reorder rows.
+  const owner = entry;
+  if (section && Array.isArray(profile[section])) ref.aiOwnerMatches = live => {
+    const copy = {...ref, el:live};
+    attachSmartFillSourceContext(copy, profile);
+    return owner && owner === copy.aiOwner;
+  };
+  ref.aiOwner = entry;
+  return ref.aiCatalog.size > 0;
+}
+
+function aiHumanField(label, type) {
+  return !!resolveSalaryField({},label,type) || isProtectedQuestion(label) ||
+    /工资|待遇|薪资|年薪|月薪|薪酬|薪金|内推|推荐人|推荐码|证明人|同意|授权|salary|compensation|referr|consent/i.test(label) ||
+    ['salaryUnit','salaryPeriod','salaryCurrency','referrerName','referralCode'].includes(type);
+}
+
+function assignAiCatalog(ref, section, entry) {
+  ref.aiCatalog = new Map();
+  ref.sourceText = '';
+  if (!section || !entry || typeof entry !== 'object') return;
+  const label = ref.label || '';
+  // Salary units, third-party identity and declarations require deterministic handling.
+  const detect = ref.el && detectField(ref.el);
+  if (aiHumanField(label,detect?.fieldType)) return;
+  if (detect && ['unresolved_owner','ambiguous_date','ambiguous_alias'].includes(detect.via)) return;
+  const known = Object.assign(Object.create(null),profileSchema[section]);
+  for (const {key,label:name} of REGION_ENTRY_FIELD_DEFS[section] || []) known[key]=name;
+  const standard = {
+    basicInfo:'fullName firstName lastName phone email gender birthDate idCard ethnicity hometown graduationDate maritalStatus currentCity emergencyContact emergencyPhone street address city state country linkedin github website',
+    jobIntention:'expectedPosition expectedCity availableDate', education:'gpa degreeType schoolType',
+    workExperience:'city workType', projects:'techStack projectType projectUrl',
+    familyMembers:'name relation phone employer position', certificates:'name issuer date expiryDate code',
+    languageSkills:'cet4 cet6 ielts toefl otherLanguages', skills:'skills', introTemplates:'content'
+  };
+  for (const key of (standard[section] || '').split(' ').filter(Boolean)) known[key] ||= resolveFieldLabel(section,key);
+  if (profileListKeys.includes(section)) { known.startDate='开始日期';known.endDate='结束日期'; }
+  const category = String(section);
+  const exact = hintKey(label);
+  const extType = String(detect?.fieldType || '').split(':').pop();
+  const strict = /name|phone|email|idcard|address|emergency|health|blood|religion|political|birth|national|marital|ethnic|wechat|studentId|number|salary|reference|counselor|advisor|^qq$|^code$/i;
+  for (const [key,title] of Object.entries(known)) {
+    if (!Object.hasOwn(entry,key) || /salary|referr|^referred$|declaration|consent/i.test(key)) continue;
+    let value = entry[key];
+    if (typeof value !== 'string' && typeof value !== 'number') continue;
+    value = String(value).trim();
+    if (!value) continue;
+    const comboKey = /证件号|身份证/.test(label) && /·类型$|·内容$/.test(label) ?
+      (/·类型$/.test(label) ? 'idCardType' : 'idCard') : null;
+    if (comboKey && key !== comboKey) continue;
+    if (!comboKey && strict.test(key) && (section === 'basicInfo' || /reference|counselor|advisor|phone|email|studentId|number|salary|^code$/i.test(key)) &&
+        extType !== key && hintKey(title) !== exact) continue;
+    ref.aiCatalog.set(category+'.'+key,{label:title, value});
+  }
+  ref.sourceText = JSON.stringify([...ref.aiCatalog.values()].map(item => item.value));
+}
+
+function aiMappingPayload(ref, clean = aiTextFilter({})) {
+  const data = {position:ref.position, label:clean(ref.label || ''), kind:ref.kind || ref.type || ref.tagName?.toLowerCase(),
+    candidates:[...(ref.aiCatalog || [])].map(([path,item])=>({path,label:item.label}))};
+  if (ref.kind === 'widget-select') data.widgetSelect = true;
+  if (ref.cascadeGroupId) { data.cascadeGroup=ref.cascadeGroupId; data.level=ref.cascadeIndex+1; data.cascadeLevels=ref.cascadeLevels; }
+  return data;
+}
+
+function aiLocalValue(ref, path) {
+  if (typeof path !== 'string' || !ref.aiCatalog?.has(path)) return null;
+  const value = ref.aiCatalog.get(path).value;
+  if (!ref.cascadeGroupId) return value;
+  if (ref.cascadeIndex !== 0) return null;
+  const levels = value.match(/[^省市区县、/，]+?(?:自治区|自治州|省|市|区|县)/g) || [];
+  return levels.length === ref.cascadeLevels && levels.join('') === value ? levels : null;
 }
 
 function smartFillLeafValues(sourceText) {
@@ -762,136 +854,6 @@ function parseSmartFillAiJson(text) {
   }
 }
 
-// 纯函数：把 profile 压缩成不超过 3000 字的紧凑 JSON 摘要（空值剔除，长文截断）
-function buildSmartFillProfileDigest(profile, allowedSections) {
-  const pick = (obj, keys) => {
-    if (!obj || typeof obj !== 'object') return null;
-    const entries = keys
-      .map((key) => [key, String(obj[key] ?? '').trim()])
-      .filter(([, value]) => value);
-    return entries.length ? Object.fromEntries(entries) : null;
-  };
-
-  const digest = {};
-  const basicInfo = pick(profile?.basicInfo, [
-    'fullName', 'firstName', 'lastName', 'phone', 'phoneType', 'email', 'gender', 'birthDate', 'idCard',
-    'politicalStatus', 'ethnicity', 'hometown', 'sourcePlace', 'registeredAddress', 'nationality',
-    'leagueJoinDate', 'partyJoinDate', 'height', 'weight', 'health', 'graduationDate',
-    'emergencyContact', 'emergencyRelation', 'emergencyPhone',
-    'address', 'street', 'city', 'state', 'country', 'zipCode', 'location',
-    'linkedin', 'github', 'website', 'twitter', 'maritalStatus', 'currentCity',
-    'englishName', 'wechat', 'qq', 'idCardType', 'bloodType', 'registeredAddressType', 'religion',
-    'honor', 'specialSkills', 'openToWork', 'permanentResidencePermit', 'jobSources',
-    'foreignCitizenship', 'relativesEmployed', 'yearsOfWork',
-    'lastNamePinyin', 'firstNamePinyin', 'namePinyinFull',
-    'homeAddress'
-  ]);
-  if (basicInfo) digest.basicInfo = basicInfo;
-
-  const education = (profile?.education || []).map((item) => pick(item, [
-    'school', 'college', 'major', 'degree', 'academicDegree', 'degreeType', 'schoolType',
-    'startDate', 'endDate', 'gpa', 'rank', 'courses', 'schoolProvince', 'schoolCity', 'schoolDistrict'
-  ])).filter(Boolean);
-  if (education.length) digest.education = education;
-
-  const workExperience = (profile?.workExperience || []).map((item) => ({
-    ...(pick(item, ['company', 'department', 'position', 'workType', 'city', 'startDate', 'endDate']) || {}),
-    description: String(item?.description || '').trim().slice(0, 100)
-  })).filter((item) => Object.keys(item).length > 1).map((item) => ({
-    ...item, description: item.description || undefined
-  }));
-  if (workExperience.length) digest.workExperience = workExperience;
-
-  const projects = (profile?.projects || []).map((item) => ({
-    ...(pick(item, ['name', 'role', 'projectType', 'techStack', 'startDate', 'endDate', 'projectUrl']) || {}),
-    responsibilities: String(item?.responsibilities || '').trim().slice(0, 100)
-  })).filter((item) => Object.keys(item).length > 1).map((item) => ({
-    ...item, responsibilities: item.responsibilities || undefined
-  }));
-  if (projects.length) digest.projects = projects;
-
-  const awards = (profile?.awards || []).map((item) => pick(item, ['name', 'level', 'issuer', 'date'])).filter(Boolean);
-  if (awards.length) digest.awards = awards;
-
-  const certificates = (profile?.certificates || []).map((item) =>
-    typeof item === 'string' ? { name: item } : pick(item, ['name', 'code', 'issuer', 'date', 'expiryDate', 'level', 'description'])
-  ).filter(Boolean);
-  if (certificates.length) digest.certificates = certificates;
-
-  const familyMembers = (profile?.familyMembers || []).map((item) =>
-    pick(item, ['name', 'relation', 'employer', 'position', 'phone', 'birthDate', 'politicalStatus', 'homeAddress'])).filter(Boolean);
-  if (familyMembers.length) digest.familyMembers = familyMembers;
-
-  const languageSkills = pick(profileLanguageScores(profile), [...LEGACY_LANGUAGE_SCORES, 'otherLanguages']);
-  if (languageSkills) digest.languageSkills = languageSkills;
-  const languageCertificates = profileLanguageEntries(profile).map(item =>
-    pick(item, Object.keys(profileSchema.languageCertificates))).filter(Boolean);
-  if (languageCertificates.length) digest.languageCertificates = languageCertificates;
-
-  const commonAnswers = {};
-  for (const [key, value] of Object.entries(profile?.commonAnswers || {})) {
-    const text = Array.isArray(value) ? value.filter(Boolean).join('、') : String(value ?? '').trim();
-    if (text) commonAnswers[key] = text.slice(0, 120);
-  }
-  if (Object.keys(commonAnswers).length) digest.commonAnswers = commonAnswers;
-
-  const jobIntention = pick(profile?.jobIntention, [
-    'expectedCity', 'expectedPosition', 'expectedIndustry', 'expectedSalary', 'currentSalary', 'availableDate', 'referralCode',
-    'recruitSource', 'willingToTravel', 'acceptAdjustment', 'acceptCounty',
-    'salaryCurrency', 'salaryUnit', 'salaryPeriod'
-  ]);
-  if (jobIntention) digest.jobIntention = jobIntention;
-
-  if (allowedSections && allowedSections.size) {
-    for (const key of Object.keys(digest)) {
-      if (!allowedSections.has(key)) delete digest[key];
-    }
-  }
-
-  let text = JSON.stringify(digest);
-  if (text.length > SMART_FILL_DIGEST_LIMIT) {
-    // 超预算时按优先级从低到高丢弃区块，basicInfo/education 永不先丢
-    const dropOrder = ['commonAnswers', 'awards', 'certificates', 'familyMembers', 'jobIntention', 'projects', 'workExperience', 'languageSkills'];
-    for (const key of dropOrder) {
-      delete digest[key];
-      text = JSON.stringify(digest);
-      if (text.length <= SMART_FILL_DIGEST_LIMIT) break;
-    }
-  }
-  if (text.length > SMART_FILL_DIGEST_LIMIT) {
-    // 仍超预算则逐轮压短剩余字段的字符串值（始终输出可解析的 JSON，绝不硬截断）
-    for (const cap of [80, 40, 20, 10]) {
-      truncateDigestStrings(digest, cap);
-      text = JSON.stringify(digest);
-      if (text.length <= SMART_FILL_DIGEST_LIMIT) break;
-    }
-  }
-  if (text.length > SMART_FILL_DIGEST_LIMIT) {
-    // 最后兜底：只保留 basicInfo（没有则空对象），值压到 10 字；理论不可达，仍保证合法 JSON
-    const bare = digest.basicInfo ? truncateDigestStrings({ ...digest.basicInfo }, 10) : {};
-    text = JSON.stringify(bare);
-    if (text.length > SMART_FILL_DIGEST_LIMIT) text = '{}';
-  }
-  return text;
-}
-
-// 就地截断 digest 内所有超过 cap 的字符串值（digest 是全新构建的对象，可安全变更）
-function truncateDigestStrings(node, cap) {
-  if (Array.isArray(node)) {
-    for (const item of node) truncateDigestStrings(item, cap);
-  } else if (node && typeof node === 'object') {
-    for (const key of Object.keys(node)) {
-      const value = node[key];
-      if (typeof value === 'string') {
-        if (value.length > cap) node[key] = value.slice(0, cap);
-      } else {
-        truncateDigestStrings(value, cap);
-      }
-    }
-  }
-  return node;
-}
-
 // 级联组写入：按层级依次展开选择，层间等待下级选项加载，任一层失败即停止该组。
 // 返回完成的层数（0 表示整组未写入）。aiSmartFill 与选区填入共用，logTag 为日志前缀。
 async function fillSmartFillCascadeGroup(ref, values, allRefs, logTag, options) {
@@ -944,10 +906,12 @@ async function applySmartFillAiItems(items, batchRefs, allRefs, logTag, options)
     await waitForFillCheckpoint(opts.task || null);
     // 单项异常隔离：畸形项记 warn 后跳过，绝不中断本批后续字段
     try {
-      const item = normalizeSmartFillAiItem(rawItem);
+      const ref = refByPosition.get(rawItem?.position);
+      const local = ref ? aiLocalValue(ref,rawItem?.ref) : null;
+      const item = normalizeSmartFillAiItem({position:rawItem?.position, value:local});
       if (!item) {
         if (typeof appLog !== 'undefined') {
-          appLog.warn('content', `${logTag}_item`, '忽略畸形结果项', { item: JSON.stringify(rawItem).slice(0, 120) });
+          appLog.warn('content', `${logTag}_item`, '忽略无法在本地解析的字段引用');
         }
       } else {
         const ref = refByPosition.get(item.position);
@@ -955,7 +919,7 @@ async function applySmartFillAiItems(items, batchRefs, allRefs, logTag, options)
           if (typeof appLog !== 'undefined') appLog.warn('content', `${logTag}_item`, `结果项 position 不在本批: ${item.position}`);
         } else {
           const live = resolveSmartFillField(ref);
-          if (live) {
+          if (live && (!ref.aiOwnerMatches || ref.aiOwnerMatches(live))) {
             const check = validateSmartFillValue(ref, item.value);
             if (!check.ok) {
               if (typeof appLog !== 'undefined') {

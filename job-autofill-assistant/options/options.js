@@ -779,6 +779,7 @@ function loadProfileToForm(profile) {
   setInputValue('currentSalary', job.currentSalary);
   setInputValue('availableDate', job.availableDate);
   setInputValue('referralCode', job.referralCode);
+  setInputValue('referrerName', job.referrerName);
   setInputValue('recruitSource', job.recruitSource);
   setInputValue('willingToTravel', job.willingToTravel);
 
@@ -1932,6 +1933,7 @@ function collectProfileUpdates() {
       currentSalary: document.getElementById('currentSalary')?.value.trim() || '',
       availableDate: document.getElementById('availableDate')?.value.trim() || '',
       referralCode: document.getElementById('referralCode')?.value.trim() || '',
+      referrerName: document.getElementById('referrerName')?.value.trim() || '',
       recruitSource: document.getElementById('recruitSource')?.value.trim() || '',
       willingToTravel: document.getElementById('willingToTravel')?.value || ''
     },
@@ -2469,7 +2471,7 @@ function fillParsedData(data) {
   // 求职意向
   currentProfile.jobIntention = currentProfile.jobIntention || {};
   const ji = data.jobIntention || {};
-  ['expectedCity', 'expectedPosition', 'expectedIndustry', 'expectedSalary', 'currentSalary', 'availableDate', 'referralCode', 'recruitSource', 'willingToTravel'].forEach(key => {
+  ['expectedCity', 'expectedPosition', 'expectedIndustry', 'expectedSalary', 'currentSalary', 'availableDate', 'referralCode', 'referrerName', 'recruitSource', 'willingToTravel'].forEach(key => {
     if (ji[key]) {
       setInputValue(key, ji[key]);
       currentProfile.jobIntention[key] = ji[key];

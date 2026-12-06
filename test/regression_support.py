@@ -57,11 +57,11 @@ def start_server():
     return server, f"http://127.0.0.1:{server.server_address[1]}"
 
 
-def chrome_path() -> str:
+def chrome_path() -> str | None:
     for candidate in CHROME_CANDIDATES:
         if candidate and Path(candidate).exists():
             return candidate
-    raise SystemExit("找不到 Chrome/Edge，请设置 CHROME_PATH")
+    return None  # Use Playwright-managed Chromium when a system browser was not found.
 
 
 def read_content_assets():

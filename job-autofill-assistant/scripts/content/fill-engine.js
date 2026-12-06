@@ -424,7 +424,7 @@ async function fillForm(profile, options) {
           // Preserve the original write across a rerender only with a unique stable identity.
           const previous = input.id && results.filter(row => row.status === 'filled' && row.element &&
             !row.element.isConnected && row.element.id === input.id && originalRoots.get(row.element) === input.getRootNode() &&
-            row.label === (getClosestLabelText(input) || input.placeholder || input.name));
+            (row.targetLabel || row.label) === (getClosestLabelText(input) || input.placeholder || input.name));
           if (previous?.length === 1 && !input.closest('.form-item--phoenix') &&
               input.getRootNode().querySelectorAll('#' + CSS.escape(input.id)).length === 1) {
             previous[0].element = input;
@@ -478,12 +478,20 @@ async function fillForm(profile, options) {
           const values = [binding.entry.startDate, binding.entry.endDate];
           const hasValue = fields.some(fieldHasValue);
           const written = !hasValue && await fillAntDateRange(fields, values, { ...opts, signal, task });
-          for (const endpoint of endpoints) {
+          for (const [index, endpoint] of endpoints.entries()) {
             const kept = hasValue && fieldHasValue(endpoint.input);
             const status = written ? 'filled' : kept ? 'skipped_has_value' : 'needs_review';
             const reason = written || kept ? '' : endpoint.input.hasAttribute('data-job-autofill-manual') ? 'date_precision_required' : 'range_not_committed';
-            if (written) filledCount++;
-            results.push(fillResultEntry(endpoint.input, endpoint.detection, status, reason));
+            if (written) {
+              filledCount++;
+              recheckFields.set(endpoint.input, Date.now() + 420);
+              originalRoots.set(endpoint.input, endpoint.input.getRootNode());
+            }
+            const row = fillResultEntry(endpoint.input, endpoint.detection, status, reason, written ? values[index] : undefined);
+            row.targetLabel = row.label;
+            const endpointLabel = index === 0 ? '开始日期' : '结束日期';
+            if (row.label !== endpointLabel) row.label += ' · ' + endpointLabel;
+            results.push(row);
           }
           continue;
         }
@@ -526,8 +534,9 @@ async function fillForm(profile, options) {
       if (preserveExisting && fieldHasValue(input)) {
         const invalidCompetition = binding?.key === 'name' && binding?.module.section === 'awards' &&
           getClosestLabelText(input) === '竞赛名称' && !verifyFieldWrite(input, input.value);
-        results.push(fillResultEntry(input, detection, invalidCompetition ? 'needs_review' : 'skipped_has_value',
-          invalidCompetition ? 'validation_failed' : '已有值，保持不变'));
+        const invalid = invalidCompetition || fieldShowsValidationError(input);
+        results.push(fillResultEntry(input, detection, invalid ? 'needs_review' : 'skipped_has_value',
+          invalidCompetition ? 'validation_failed' : invalid ? 'existing_value_invalid' : '已有值，保持不变'));
         continue;
       }
       if (binding && (!binding.entry || !binding.key)) {
@@ -561,7 +570,15 @@ async function fillForm(profile, options) {
     const isSelect = input.tagName.toLowerCase() === 'select';
 
     // 根据字段类型填充对应的值
-    if (binding) valueToFill = repeatFieldValue(binding.entry, binding.key);
+    const salary = resolveSalaryField(profile.jobIntention, salaryLabelWithUnit(input, getClosestLabelText(input)), fieldType);
+    if (salary) {
+      attemptedFields.add(input);
+      if (salary.reason) {
+        results.push(fillResultEntry(input, detection, 'needs_review', salary.reason));
+        continue;
+      }
+      valueToFill = salary.value;
+    } else if (binding) valueToFill = repeatFieldValue(binding.entry, binding.key);
     else switch (fieldType) {
       // 基础信息
       case 'fullName':
@@ -732,18 +749,14 @@ async function fillForm(profile, options) {
       case 'expectedPosition':
         valueToFill = profile.jobIntention?.expectedPosition;
         break;
-      case 'expectedSalary':
-        if (/年薪|月薪/.test(getClosestLabelText(input)) && (!profile.jobIntention?.salaryPeriod || !getClosestLabelText(input).includes(profile.jobIntention.salaryPeriod) || !profile.jobIntention.salaryUnit)) {
-          if (profile.jobIntention?.expectedSalary) markManual(input, `${profile.jobIntention.expectedSalary}（请确认薪资周期和单位）`);
-          break;
-        }
-        valueToFill = profile.jobIntention?.expectedSalary;
-        break;
       case 'availableDate':
         valueToFill = profile.jobIntention?.availableDate;
         break;
       case 'referralCode':
         valueToFill = profile.jobIntention?.referralCode;
+        break;
+      case 'referrerName':
+        valueToFill = profile.jobIntention?.referrerName;
         break;
       case 'recruitSource':
         valueToFill = profile.jobIntention?.recruitSource || profile.basicInfo?.jobSources;
@@ -1200,9 +1213,12 @@ async function fillForm(profile, options) {
     results.push(fillResultEntry(null, null, 'failed', `扩展字段：${error?.message || error}`));
   }
   for (const input of unmappedFields) {
-    if (!siteFields.has(input) && input.isConnected && !fieldHasValue(input) && !results.some(row => row.element === input)) {
-      results.push(fillResultEntry(input, null, 'needs_review', 'unrecognized_field'));
-    }
+    if (siteFields.has(input) || !input.isConnected || results.some(row => row.element === input)) continue;
+    if (isReviewOnlyCheck(input)) {
+      if (!(input.checked || input.getAttribute('aria-checked') === 'true'))
+        results.push(fillResultEntry(input, null, 'needs_review', 'manual_confirmation_required'));
+    } else if (!fieldHasValue(input)) results.push(fillResultEntry(input, null, 'needs_review', 'unrecognized_field'));
+    else if (fieldShowsValidationError(input)) results.push(fillResultEntry(input, null, 'needs_review', 'existing_value_invalid'));
   }
   let attachmentNotes = [];
   if (!incremental) {
@@ -1259,6 +1275,10 @@ async function fillForm(profile, options) {
   const byItem = new Map();
   const duplicates = new Set();
   for (const row of results) {
+    if (row.status === 'skipped_has_value' && row.element?.isConnected && fieldShowsValidationError(row.element)) {
+      row.status = 'needs_review';
+      row.reason = 'existing_value_invalid';
+    }
     const proof = beisenResultProofs.get(row);
     if (proof) {
       const item = beisenCurrentItem(proof, beisenCache);

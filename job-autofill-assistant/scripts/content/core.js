@@ -123,13 +123,13 @@ function withTimeout(promise, timeoutMs, onTimeout, task) {
 // ============================================================================
 // 组件下拉会话与面板归属：防止旧字段的迟到/残留弹层污染后续字段
 // - generation 代际：新一次组件下拉写入开始时递增；旧会话的等待条件发现代际落后立即放弃。
-// - 面板归属（ownership）：面板首次被某触发控件使用时记录归属；其他控件的会话跳过该面板，
-//   同一控件的失败重试/连续写入仍可复用（quick-retry 场景不受影响）。
+// - 匿名面板保留已有归属。只有明确关联的共享面板在新控件重新打开、刷新时才交给它。
 // - 收尾时尝试关闭残留面板（body 点击）；归属表在每次新的填充任务开始时整体重置。
 // ============================================================================
 
 var widgetDropdownGeneration = 0;
-var dropdownPanelOwners = new WeakMap(); // panel -> 首个使用它的触发控件
+var dropdownPanelOwners = new WeakMap(); // panel -> 最近一次有明确归属的触发控件
+var unresolvedDropdownTriggers = new WeakMap(); // tree -> last anonymous trigger whose portal never appeared
 
 function beginWidgetDropdownSession() {
   widgetDropdownGeneration += 1;
@@ -137,10 +137,7 @@ function beginWidgetDropdownSession() {
   return { generation: generation, isCurrent: () => widgetDropdownGeneration === generation };
 }
 
-// 面板归属登记：owner 为当前触发控件。无主面板登记为该控件所有；
-// 已有归属且不是当前控件 → 属于其他字段的弹层，返回 false（跳过）。
-// 例外：原归属控件已从 DOM 移除（SPA 重渲染）时允许重新归属。
-function claimDropdownPanel(panel, ownerEl) {
+function claimDropdownPanel(panel, ownerEl, reopenedForOwner = false) {
   if (!panel) return false;
   const owner = dropdownPanelOwners.get(panel);
   if (owner === undefined) {
@@ -149,7 +146,8 @@ function claimDropdownPanel(panel, ownerEl) {
   }
   if (owner === ownerEl) return true;
   try {
-    if (owner && owner.isConnected === false) {
+    if (owner && (!owner.isConnected || (reopenedForOwner &&
+        (owner.closest?.('[role="combobox"]') || owner).getAttribute('aria-expanded') !== 'true'))) {
       dropdownPanelOwners.set(panel, ownerEl);
       return true;
     }
@@ -212,7 +210,19 @@ function writableBox(el) {
   return inner || el;
 }
 
-var FILL_CONTROL_SELECTOR = ['input:not([type])', ...['text','email','tel','number','date','month','url','search','radio'].map(type => 'input[type="' + type + '"]'),
+// Required checkboxes may be the only thing preventing submission. Inventory them for review,
+// but never send them through the writers (including manual-value, AI and site-specific paths).
+function isReviewOnlyCheck(el) {
+  return !!el?.matches?.('input[type=checkbox]:required, input[type=checkbox][aria-required=true], [role=checkbox][aria-required=true]');
+}
+
+function fieldShowsValidationError(el) {
+  return !!el && (el.validity?.valid === false || el.getAttribute?.('aria-invalid') === 'true' ||
+    !!el.closest?.('.ant-form-item-has-error,.el-form-item.is-error,.tec-form-item.is-error') ||
+    !!el.closest?.('.form-item--phoenix')?.querySelector('.form-item__error')?.textContent.trim());
+}
+
+var FILL_CONTROL_SELECTOR = ['input:not([type])', 'input[type=checkbox]:required', 'input[type=checkbox][aria-required=true]', '[role=checkbox][aria-required=true]', ...['text','email','tel','number','date','month','url','search','radio'].map(type => 'input[type="' + type + '"]'),
   'textarea','select','[role="combobox"]','[aria-haspopup="listbox"]','[contenteditable="true"]'].join(',');
 
 function discoverFillFields(root = document, onRoot) {
@@ -225,12 +235,13 @@ function discoverFillFields(root = document, onRoot) {
     }
     const scan = node => {
       if (node.matches(FILL_CONTROL_SELECTOR)) {
-        const el = writableBox(node);
+        const reviewOnly = isReviewOnlyCheck(node);
+        const el = reviewOnly ? node : writableBox(node);
         const wrapper = el.closest('.ant-select,.el-select,.rc-select,.semi-select,.arco-select,.ant-picker,.el-date-editor');
         if (!el.disabled && !el.closest('fieldset:disabled,[inert],[aria-disabled=true],[id^="job-autofill-"],[role=listbox]') &&
             (!el.readOnly || wrapper || isWidgetSelectTrigger(el) || isSelectWidget(el) || el.closest('.form-item--phoenix,.tec-date-picker,.el-cascader') || el.matches('.tec-cascade__input')) &&
-            !isIgnoredInput(el) && (isElementTrulyVisible(el) || isElementTrulyVisible(wrapper) ||
-            (el.type === 'radio' && isElementTrulyVisible(el.closest('label'))))) fields.add(el);
+            (reviewOnly || !isIgnoredInput(el)) && (isElementTrulyVisible(el) || isElementTrulyVisible(wrapper) ||
+            ((reviewOnly || el.type === 'radio') && isElementTrulyVisible(el.closest('label'))))) fields.add(el);
       }
       if (node.shadowRoot) visit(node.shadowRoot);
       if (node.tagName === 'IFRAME' && isElementTrulyVisible(node)) {
@@ -361,7 +372,19 @@ function getClosestLabelText(input) {
   }
 }
 
-// 获取元素的所有识别特征
+// Salary forms sometimes render the unit outside the label (for example, an Ant
+// input addon). Read only this input's own wrapper, never an adjacent salary row.
+function salaryLabelWithUnit(input, label) {
+  if (!/薪|工资|待遇|salary/i.test(label)) return label;
+  const wrapper = input.closest?.('.ant-input-group-wrapper,.el-input-group,.form-group,.ant-form-item,.el-form-item');
+  const suffix = wrapper?.querySelector('.ant-input-group-addon,.ant-input-suffix,.el-input-group__append,.input-group-text,[data-unit]');
+  const parts = [input.placeholder, input.getAttribute('data-unit')];
+  if (suffix && wrapper.querySelectorAll('input:not([type=hidden])').length === 1) parts.push(suffix.getAttribute('data-unit') || suffix.textContent);
+  const hints = parts.map(t => String(t || '').normalize('NFKC').trim())
+    .filter(t => t && t.length <= 24 && /^(?:单位[：:]?\s*)?(?:(?:人民币|美元|港币|港元|欧元|cny|rmb|usd|hkd|eur|元|万元|千元|[万千k])\s*)+(?:\s*\/\s*[月年])?$/i.test(t));
+  return label + [...new Set(hints)].filter(t => !label.includes(t)).map(t => '（' + t + '）').join('');
+}
+
 function getElementFeatures(element) {
   const name = (element.name || '').toLowerCase();
   const id = (element.id || '').toLowerCase();
@@ -609,8 +632,8 @@ var  FIELD_PATTERNS = {
     /到岗时间|最快到岗|入职时间/i
   ],
   referralCode: [
-    /^(referral.*code|recommender|内推码|推荐码|推荐人|伯乐码)$/i,
-    /内推码|推荐码|推荐人|伯乐码/i
+    /^(referral.*code|内推码|推荐码|伯乐码)$/i,
+    /内推码|推荐码|伯乐码/i
   ],
   recruitSource: [
     /^(recruit.*source|source.*recruit|channel|信息来源|招聘渠道|获取渠道|获知渠道|渠道来源)$/i,
@@ -837,6 +860,7 @@ var  FIELD_PATTERNS = {
 // 判断输入框是否应被忽略（排除全站搜索框、登录验证码框、密码框等）
 function isIgnoredInput(element, features) {
   if (!element) return true;
+  if (isReviewOnlyCheck(element)) return true;
   if (element.disabled) return !isSelectWidget(element) && !element.closest('.el-date-editor');
 
   // 1. 悬浮窗或抽屉内部元素排除
