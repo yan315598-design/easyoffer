@@ -1,5 +1,7 @@
 # 易offer / easyoffer
 
+[2.1.0 修改与验证说明](docs/2.1.0-架构整改验收.md)涵盖字段核验、资料合并、AI 数据范围、备份恢复与重新加载步骤。
+
 <img src="job-autofill-assistant/icons/icon512.png" alt="易offer / easyoffer Logo" width="148">
 
 **网申填写助手 · Job application autofill assistant**

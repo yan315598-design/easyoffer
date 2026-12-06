@@ -9,11 +9,10 @@ import sys
 def main():
     root = Path(__file__).resolve().parents[1]
     test = root / "test"
-    commands = [
-        [sys.executable, "-B", "-X", "utf8", str(path)]
-        for path in sorted(test.glob("*.py"))
-        if path.name not in {"regression_support.py", "run_all.py"}
-    ] + [["node", str(path)] for path in sorted(test.glob("*.mjs")) if path.name != "helpers.mjs"]
+    subprocess.run([sys.executable,"-B",str(root/"tools"/"build_id.py")], cwd=root, check=True)
+    suites = (test / 'release-suites.txt').read_text(encoding='utf-8').splitlines()
+    commands = [(['node'] if name.endswith('.mjs') else [sys.executable,'-B','-X','utf8']) +
+                [str(test/name)] for name in suites]
     env = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1", "PYTHONIOENCODING": "utf-8"}
 
     def run(command):
