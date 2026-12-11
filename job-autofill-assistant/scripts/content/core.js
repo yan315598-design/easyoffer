@@ -216,29 +216,62 @@ function isReviewOnlyCheck(el) {
   return !!el?.matches?.('input[type=checkbox]:required, input[type=checkbox][aria-required=true], [role=checkbox][aria-required=true]');
 }
 
+function isManualTimeField(el) {
+  return el?.matches?.('input[type=time],input[type=datetime-local],input[type=week]') === true;
+}
+
+var auxiliaryForms = new WeakMap();
+function isAuxiliaryForm(form) {
+  if (auxiliaryForms.has(form)) return auxiliaryForms.get(form);
+  const heading = form.querySelector('h1,h2,h3,legend');
+  const purpose = [form.id, form.name, form.getAttribute('aria-label'), form.getAttribute('action'),
+    heading?.textContent, form.querySelector('[type="submit"]')?.textContent].join(' ');
+  const auxiliary = /订阅|简讯|站内搜索|意见反馈|newsletter|subscri(?:be|ption)|job[-_ ]?alerts?|feedback/i.test(purpose) ||
+    Boolean(form.closest('footer,nav,[role="contentinfo"],[role="navigation"]') &&
+      !/网申|申请|应聘|简历|apply|application|resume/i.test(purpose));
+  // Only reuse a form classification during the current synchronous scan.
+  auxiliaryForms.set(form, auxiliary);
+  Promise.resolve().then(() => auxiliaryForms.delete(form));
+  return auxiliary;
+}
+
+// A recruiting page can contain several independent forms. Keep auxiliary forms and
+// inactive steps outside the inventory, including when a live rescan starts inside one.
+function outsideApplicationScope(el) {
+  for (let node = el; node; ) {
+    if (node.closest?.('[inert]') || node.parentElement?.closest?.('[hidden],[aria-hidden="true"]')) return true;
+    const form = node.form || node.closest?.('form');
+    if (form && isAuxiliaryForm(form)) return true;
+    const root = node.getRootNode?.();
+    node = root?.host || root?.defaultView?.frameElement;
+  }
+  return false;
+}
+
 function fieldShowsValidationError(el) {
   return !!el && (el.validity?.valid === false || el.getAttribute?.('aria-invalid') === 'true' ||
+    (el.value && typeof selectionBusinessKey === 'function' && selectionBusinessKey(el)?.value.trim() === '') ||
     !!el.closest?.('.ant-form-item-has-error,.el-form-item.is-error,.tec-form-item.is-error') ||
     !!el.closest?.('.form-item--phoenix')?.querySelector('.form-item__error')?.textContent.trim());
 }
 
-var FILL_CONTROL_SELECTOR = ['input:not([type])', 'input[type=checkbox]:required', 'input[type=checkbox][aria-required=true]', '[role=checkbox][aria-required=true]', ...['text','email','tel','number','date','month','url','search','radio'].map(type => 'input[type="' + type + '"]'),
+var FILL_CONTROL_SELECTOR = ['input:not([type])', 'input[type=checkbox]:required', 'input[type=checkbox][aria-required=true]', '[role=checkbox][aria-required=true]', ...['text','email','tel','number','date','month','url','search','radio','time','datetime-local','week'].map(type => 'input[type="' + type + '"]'),
   'textarea','select','[role="combobox"]','[aria-haspopup="listbox"]','[contenteditable="true"]'].join(',');
 
 function discoverFillFields(root = document, onRoot) {
   const fields = new Set();
   const visit = scope => {
-    if (!scope || scope.closest?.('[id^="job-autofill-"],[inert],[hidden]')) return;
+    if (!scope || scope.closest?.('[id^="job-autofill-"],[inert],[hidden]') || scope.nodeType === 1 && outsideApplicationScope(scope)) return;
     if (scope.nodeType !== 1) {
       onRoot?.(scope);
       if (scope.nodeType === 9 && scope !== document && typeof bindFillTargetEvents === 'function') bindFillTargetEvents(scope);
     }
     const scan = node => {
       if (node.matches(FILL_CONTROL_SELECTOR)) {
-        const reviewOnly = isReviewOnlyCheck(node);
+        const reviewOnly = isReviewOnlyCheck(node) || isManualTimeField(node) && (node.required || node.getAttribute('aria-required') === 'true');
         const el = reviewOnly ? node : writableBox(node);
         const wrapper = el.closest('.ant-select,.el-select,.rc-select,.semi-select,.arco-select,.ant-picker,.el-date-editor');
-        if (!el.disabled && !el.closest('fieldset:disabled,[inert],[aria-disabled=true],[id^="job-autofill-"],[role=listbox]') &&
+        if (!el.disabled && !outsideApplicationScope(el) && !el.closest('fieldset:disabled,[inert],[aria-disabled=true],[id^="job-autofill-"],[role=listbox]') &&
             (!el.readOnly || wrapper || isWidgetSelectTrigger(el) || isSelectWidget(el) || el.closest('.form-item--phoenix,.tec-date-picker,.el-cascader') || el.matches('.tec-cascade__input')) &&
             (reviewOnly || !isIgnoredInput(el)) && (isElementTrulyVisible(el) || isElementTrulyVisible(wrapper) ||
             ((reviewOnly || el.type === 'radio') && isElementTrulyVisible(el.closest('label'))))) fields.add(el);
@@ -313,9 +346,7 @@ function getClosestLabelText(input) {
     const phoenix = input.closest('.form-item--phoenix');
     if (phoenix) return beisenLabel(phoenix);
     const mokaField = input.closest('[class*="apply-field-"]');
-    if (isMokaForm() && mokaField) {
-      return cleanLabel(mokaField.querySelector('[class^="title-"]')?.textContent);
-    }
+    const mokaTitle = mokaField && isMokaForm() ? cleanLabel(mokaField.querySelector('[class^="title-"]')?.textContent) : '';
     const tableField = duoyiTableField(input);
     if (tableField) return tableField.label;
     const tecLabel = input.closest('.tec-form-item')?.querySelector('.tec-form-item__label');
@@ -332,6 +363,7 @@ function getClosestLabelText(input) {
     }
     const label = input.labels?.[0] || input.closest('label') ||
       (input.id ? (input.getRootNode?.() || document).querySelector(`label[for="${CSS.escape(input.id)}"]`) : null);
+    if (label?.control && label.control !== input && label.contains(input)) return cleanLabel(input.placeholder);
     if (label) {
       const clone = label.cloneNode(true);
       clone.querySelectorAll('input, textarea, select, button').forEach((n) => n.remove());
@@ -339,6 +371,7 @@ function getClosestLabelText(input) {
       if (cleaned) return cleaned;
     }
 
+    if (mokaTitle) return mokaTitle;
     const item = antItem || input.closest('.el-form-item, .semi-form-field, .arco-form-item') ||
       input.closest('[class*="form-item"], [class*="FormItem"], [class*="formItem"], [class*="form-field"], [class*="field-item"], [class*="apply-item"]');
     if (item) {
@@ -347,7 +380,16 @@ function getClosestLabelText(input) {
       // An input group can contain a country-code or document-type selector next to the labelled text input.
       const related = titleEl?.querySelector('label[for]') || (titleEl?.matches('label[for]') ? titleEl : null);
       const linked = related?.htmlFor ? (input.getRootNode?.() || document).getElementById(related.htmlFor) : null;
-      if (cleaned && !(linked && linked !== input && input.closest('.ant-input-group-addon'))) return cleaned;
+      const controls = item.querySelectorAll('input:not([type=hidden]), select, textarea, [contenteditable=true]');
+      if (linked && linked !== input) return cleanLabel(input.placeholder);
+      if (controls.length > 1 && !input.closest('.ant-picker-range,.el-range-editor') &&
+          !['radio', 'checkbox'].includes(input.type)) {
+        // An unbound group title can describe a neighbor. Prefer the control's own hint.
+        const hint = cleanLabel(input.placeholder);
+        if (hint) return hint;
+        if (!linked && input !== controls[0]) return '';
+      }
+      if (cleaned) return cleaned;
       const first = item.firstElementChild;
       const firstText = cleanLabel(first && first.textContent);
       if (firstText && first !== input && !first.contains(input)) return firstText;
@@ -356,6 +398,7 @@ function getClosestLabelText(input) {
     let node = input;
     for (let i = 0; i < 4 && node; i++) {
       const prev = node.previousElementSibling;
+      if (prev?.matches('label') && (prev.htmlFor || prev.control) && prev.control !== input) return cleanLabel(input.placeholder);
       const cleaned = prev && !prev.matches('input, textarea, select, [role="combobox"]') &&
         !prev.querySelector('input, textarea, select, [role="combobox"]') && cleanLabel(prev.textContent);
       if (cleaned) return cleaned;
@@ -862,7 +905,7 @@ var  FIELD_PATTERNS = {
 // 判断输入框是否应被忽略（排除全站搜索框、登录验证码框、密码框等）
 function isIgnoredInput(element, features) {
   if (!element) return true;
-  if (isReviewOnlyCheck(element)) return true;
+  if (isReviewOnlyCheck(element) || isManualTimeField(element) || outsideApplicationScope(element)) return true;
   if (element.disabled) return !isSelectWidget(element) && !element.closest('.el-date-editor');
 
   // 1. 悬浮窗或抽屉内部元素排除
@@ -927,13 +970,16 @@ function parseYearMonth(dateStr) {
 // 纯函数：按出生日期计算周岁（未过生日减 1；now 可注入便于测试）。
 // birthDate 缺失或无法解析返回 ''，结果不合理（负数/超 150 岁）也返回 ''（不填）。
 function computeAgeFromBirthDate(birthDate, now) {
-  const m = String(birthDate || '').match(/(\d{4})[-/.\s年](\d{1,2})(?:[-/.\s月](\d{1,2}))?/);
+  const m = String(birthDate || '').trim().match(/^(\d{4})[-/.\s年](\d{1,2})(?:[-/.\s月](\d{1,2})日?|月)?$/);
   if (!m) return '';
   const today = now instanceof Date ? now : new Date();
   if (Number.isNaN(today.getTime())) return '';
   const birthYear = Number(m[1]);
   const birthMonth = Number(m[2]);
-  const birthDay = m[3] ? Number(m[3]) : 1;
+  const lastDay = new Date(birthYear, birthMonth, 0).getDate();
+  if (birthMonth < 1 || birthMonth > 12 || (m[3] && (+m[3] < 1 || +m[3] > lastDay))) return '';
+  if (!m[3] && today.getMonth() + 1 === birthMonth && today.getDate() < lastDay) return '';
+  const birthDay = m[3] ? Number(m[3]) : lastDay;
   let age = today.getFullYear() - birthYear;
   const beforeBirthday = (today.getMonth() + 1) < birthMonth ||
     ((today.getMonth() + 1) === birthMonth && today.getDate() < birthDay);

@@ -321,11 +321,24 @@ function fillTargetLabelOf(el) {
 function setFillTargetFromElement(el) {
   const target = resolveFillTarget(el);
   if (!target) return false;
+  const checkRow = typeof sidePanelRow === 'function' && Boolean(
+    globalThis.__CAPYBARA_CONTENT_MAIN_STATE__?.sidePanelPorts?.size ||
+    document.getElementById('job-autofill-copy-panel')?.style.display === 'flex');
   if (lastFillTarget?.el === target.el && lastFillTarget.kind === target.kind &&
-      lastFillTarget.label === target.label && matchesFieldOwner(el, lastFillTarget.proof)) return true;
+      lastFillTarget.label === target.label && (!checkRow || lastFillTarget.proof?.rowChecked) &&
+      matchesFieldOwner(el, lastFillTarget.proof)) return true;
   target.id = globalThis.crypto?.randomUUID?.() || `${Date.now()}-${Math.random()}`;
   target.url = location.href;
   target.proof = snapshotFieldOwner(target.el);
+  target.proof.groupTitles = quickGroupTitles(target.el);
+  target.proof.rowChecked = checkRow;
+  const context = checkRow && sidePanelRow(target);
+  if (context) {
+    target.proof.quickRow = context.row.root;
+    target.proof.quickIdentity = context.row.fields
+      .filter(field => field.input !== target.el && context.module.identity.includes(field.key))
+      .map(field => [field.input, repeatControlValue(field.input)]);
+  }
   lastFillTarget = target;
   updateFillTargetBar();
   if (typeof publishSidePanelTarget === 'function') publishSidePanelTarget();
@@ -364,6 +377,19 @@ function fieldOwnerElement(input) {
     input.closest?.('section,fieldset,form') || input.parentElement;
 }
 
+function quickGroupTitles(input) {
+  const titles = [];
+  for (let node = input.parentElement; node; node = node.parentElement) {
+    if (!node.matches?.('fieldset,section,[role="group"],[data-title],[data-profile-section]')) continue;
+    const labelled = node.getAttribute('aria-labelledby')?.split(/\s+/)
+      .map(id => node.getRootNode().getElementById?.(id)?.textContent || '').join(' ').trim();
+    const title = labelled || node.getAttribute('aria-label') || node.getAttribute('data-title') ||
+      node.querySelector(':scope > legend,:scope > h1,:scope > h2,:scope > h3,:scope > h4,:scope > [role="heading"],:scope > .section-title')?.textContent;
+    titles.push(String(title || '').trim().replace(/\s+/g, ' '));
+  }
+  return JSON.stringify(titles);
+}
+
 function snapshotFieldOwner(input) {
   const row = input.closest?.('[data-record-id],[data-row-key],tr,article,.record-row,.experience-row');
   const owner = fieldOwnerElement(input);
@@ -379,6 +405,9 @@ function matchesFieldOwner(input, proof, restoredIdentities) {
       input.id !== proof.id || input.getAttribute('name') !== proof.name ||
       fillTargetLabelDrifted(proof.label, fillTargetLabelOf(input))) return false;
   const owner = fieldOwnerElement(input);
+  if (proof.groupTitles !== undefined && proof.groupTitles !== quickGroupTitles(input)) return false;
+  if (proof.quickRow && (!proof.quickRow.contains(input) || !proof.quickIdentity.every(([peer, value]) =>
+    peer.isConnected && proof.quickRow.contains(peer) && repeatControlValue(peer) === value))) return false;
   for (let doc = input.ownerDocument; doc && doc !== document;) {
     const frame = doc.defaultView?.frameElement;
     if (!frame?.isConnected || frame.contentDocument !== doc) return false;

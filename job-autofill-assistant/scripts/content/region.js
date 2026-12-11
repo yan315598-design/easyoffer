@@ -771,8 +771,15 @@ async function regionFillApply(refs, skippedHasValue, category, entry, settings,
   const ruleHits = [];
   const dateHits = [];
   for (const ref of refs) {
-    if (aiHumanField(ref.label || '', detectField(ref.el)?.fieldType)) continue;
+    if (unsupportedQualifiedField(regionRefLabelText(ref))) { doneRefs.add(ref); continue; }
+    const detection = detectField(ref.el);
+    if (aiHumanField(ref.label || '', detection?.fieldType)) continue;
     if (ref.cascadeGroupId) continue; // 级联组只能整组取值（如省/市/区），交给 AI 层
+    const constrained = constrainedMapping(ref.el, detection, category, entry);
+    if (constrained) {
+      if (constrained.value != null && String(constrained.value).trim()) ruleHits.push({ref, value:constrained.value, fieldLabel:ref.label});
+      continue;
+    }
     const hit = regionMatchRuleField(regionRefLabelText(ref), fields);
     if (!hit) continue;
     if (hit.field.key === 'dateRange') { dateHits.push({ ref, field: hit.field, side: hit.side }); continue; }

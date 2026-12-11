@@ -16,9 +16,9 @@ function hintKey(s) {
 }
 
 var  FIELD_ALIASES = [
-  ['fullName', ['真实姓名', '中文姓名', '姓名', 'fullname', 'yourname']],
+  ['fullName', ['真实姓名', '中文姓名', '本人姓名', '姓名', 'fullname', 'yourname']],
   ['phone', ['手机号码', '联系电话', '手机号', '电话号码', '移动电话', '手机', '电话', 'mobilephone', 'phonenumber', 'mobile', 'phone', 'tel']],
-  ['email', ['电子邮箱', '邮箱地址', '邮件', '邮箱', 'email', 'e-mail', 'mail']],
+  ['email', ['电子邮箱', '联系邮箱', '常用邮箱', '邮箱地址', '邮件', '邮箱', 'email', 'e-mail', 'mail']],
   ['gender', ['性别', 'gender', 'sex']],
   ['birthDate', ['出生日期', '出生年月', '出生时间', '生日', 'birthday', 'birthdate', 'dateofbirth']],
   ['idCard', ['身份证号', '身份证', '证件号码', '证件号', 'idcard']],
@@ -105,7 +105,7 @@ var  FIELD_ALIASES = [
   ['paperUrl', ['论文链接']],
   ['patentName', ['专利名称', '发明名称', '实用新型名称']],
   ['patentInventor', ['专利人', '发明人', '第一发明人']],
-  ['patentDate', ['专利取得日期', '专利获得时间', '专利申请日', '专利授权日']],
+  ['patentDate', ['专利取得日期', '专利获得时间']],
   ['patentDescription', ['专利说明', '专利描述']],
   ['patentUrl', ['专利链接']]
 ];
@@ -162,7 +162,7 @@ var  SECTION_SHORT_ALIASES = {
   patent: [
     ['patentName', ['专利名称', '名称']],
     ['patentInventor', ['专利人', '发明人', '第一发明人']],
-    ['patentDate', ['取得日期', '获得时间', '申请日期', '授权日期', '日期', '时间']],
+    ['patentDate', ['取得日期', '获得时间', '日期', '时间']],
     ['patentDescription', ['说明', '专利说明', '描述']],
     ['patentUrl', ['链接', '专利链接', 'url']]
   ]
@@ -229,6 +229,125 @@ var SENSITIVE_AUTOCOMPLETE_TOKENS = new Set([
   'current-password', 'new-password', 'one-time-code', 'otp', 'cc-number', 'cc-csc', 'cc-exp', 'cc-exp-month', 'cc-exp-year', 'sms-otp'
 ]);
 
+function unsupportedQualifiedField(label) {
+  const text = hintKey(label);
+  return /(?:单位|公司|企业|学校|院校|雇主)(?:的|详细|联系|办公|通讯|通信|所在)*地址/.test(text) ||
+    /(?:备用|备选|第二|学校|校园|单位|公司)(?:的|联系|电子)*(?:邮箱|邮件地址)/.test(text);
+}
+
+function educationGpaForInput(input, entry) {
+  const source = String(entry?.gpa ?? '').trim();
+  if (!source) return '';
+  const label = getClosestLabelText(input) || '';
+  const wrapper = input.closest?.('.ant-form-item,.el-form-item,.form-group,label') || input.parentElement;
+  const description = String(input.getAttribute('aria-describedby') || '').split(/\s+/)
+    .map(id => id && (input.getRootNode?.() || document).getElementById?.(id)?.textContent).join(' ');
+  const nearby = wrapper?.querySelectorAll('input:not([type=hidden]),select,textarea').length === 1
+    ? wrapper.textContent : '';
+  const hint = [label, input.placeholder, description, nearby, input.getAttribute('data-unit')].join(' ').normalize('NFKC');
+  const max = /(?:满分(?:为)?\s*[:：]?\s*|out of\s+|\/\s*)(\d+(?:\.\d+)?)|(\d+(?:\.\d+)?)\s*(?:分制|点制|分满分|point scale)/i.exec(hint);
+  const targetScale = /百分制|百分(?:比|数)|百分满分|%|percentage/i.test(hint) ? 100 :
+    Number(max?.[1] || max?.[2] || (input.type === 'number' && input.max) || 0);
+  const parts = /^(\d+(?:\.\d+)?)\s*(?:\/\s*(\d+(?:\.\d+)?))?$/.exec(source);
+  const scale = /^\s*(\d+(?:\.\d+)?)\s*(?:分(?:制)?)?\s*$/.exec(String(entry.gpaScale ?? ''));
+  const inlineScale = Number(parts?.[2] || 0), savedScale = Number(scale?.[1] || 0);
+  if (inlineScale && savedScale && inlineScale !== savedScale) return '';
+  const sourceScale = inlineScale || savedScale;
+  if (targetScale && targetScale !== sourceScale) return '';
+  if (!targetScale && /平均分|平均成绩|average (?:grade|score|mark)/i.test(label) && !/绩点|gpa/i.test(hint) && sourceScale !== 100) return '';
+  if (parts && sourceScale && +parts[1] > sourceScale) return '';
+  return targetScale || input.type === 'number' ? parts?.[1] || '' : source;
+}
+
+function phoneNumberForInput(input, number) {
+  const nationalOnly = String(input.getAttribute('autocomplete') || '').toLowerCase().split(/\s+/).includes('tel-national') ||
+    /本地号码|国内号码|national number/i.test(getClosestLabelText(input));
+  return nationalOnly && /^\s*(?:\+|00)/.test(String(number || '')) ? '' : number;
+}
+
+function highestEducationEntry(entries) {
+  const ranks = [
+    /高中|中专|中学|high school/i,
+    /大专|专科|associate(?:'s)?(?: degree)?/i,
+    /本科|学士|bachelor|undergraduate|^b\.?\s*(?:s(?:c)?|a|eng)\.?$/i,
+    /硕士|master|^m\.?\s*(?:s(?:c)?|a|eng|b\.?a)\.?$/i,
+    /博士|doctor(?:al|ate| of)|\bph\.?\s*d\.?\b/i
+  ];
+  const ranked = entries.map(entry => {
+    const level = String(entry.degree || entry.academicDegree || '').normalize('NFKC').trim();
+    const matches = ranks.map((pattern, rank) => pattern.test(level) ? rank : -1).filter(rank => rank >= 0);
+    return matches.length === 1 ? matches[0] : -1;
+  });
+  if (ranked.includes(-1)) return null;
+  const highest = Math.max(...ranked);
+  const candidates = entries.filter((_, index) => ranked[index] === highest);
+  return candidates.length === 1 ? candidates[0] : null;
+}
+
+function resumeDocumentType(info) {
+  return info?.idCardType || (/^(?:\d{15}|\d{17}[\dXx])$/.test(String(info?.idCard || '').trim()) ? '身份证' : '');
+}
+
+function documentNumberTypeMatches(input, sourceType, typeInputs) {
+  const label = getClosestLabelText(input) || '';
+  const explicit = /护照|passport/i.test(label) ? '护照' : /身份证号|居民身份证|national id/i.test(label) ? '身份证' : '';
+  const matches = value => !!sourceType && (fieldOptionEquals('证件类型', value, sourceType) ||
+    [value, sourceType].every(type => /^(?:护照|passport)$/i.test(type)));
+  if (explicit && !matches(explicit)) return false;
+  const local = documentTypeCompanion(input);
+  if (local) return matches(local.tagName === 'SELECT' ? (local.value && local.selectedOptions[0]?.text) : widgetSelectCurrentValue(local));
+  const root = input.getRootNode?.() || input.ownerDocument || document;
+  const candidates = typeInputs || [...(input.form || root).querySelectorAll('select,input,[role="combobox"]')].filter(type =>
+    /^(证件类型|证件种类|document type|id type)$/i.test(getClosestLabelText(type)) ||
+    ['idCardType','extended:basicInfo:idCardType'].includes(detectField(type)?.fieldType));
+  const types = candidates.filter(type => type.isConnected !== false && (type.getRootNode?.() || type.ownerDocument || document) === root &&
+    type.form === input.form && isElementTrulyVisible(type));
+  if (!types.length) return true;
+  let group = input.parentElement;
+  while (group && !types.some(type => group.contains(type))) group = group.parentElement;
+  const companions = group ? types.filter(type => group.contains(type)) : [];
+  if (!companions.length) return false;
+  const selected = companions.filter(type => type.type !== 'radio' || type.checked);
+  if (selected.length !== 1) return false;
+  const type = selected[0];
+  const shown = type.tagName === 'SELECT' ? (type.value && type.selectedOptions[0]?.text) :
+    type.type === 'radio' ? getClosestLabelText(type) : isSelectWidget(type) ? widgetSelectCurrentValue(type) : type.value;
+  return matches(shown);
+}
+
+function documentTypeCompanion(input) {
+  const row = input.closest('.tec-form-item,.ant-form-item,.el-form-item,.form-group,.form-item');
+  if (!row) return null;
+  const controls = [...row.querySelectorAll('select,[role="combobox"],.tec-select__input,.el-select input,.ant-select input')];
+  const choices = controls.filter(el => !controls.some(other => other !== el && el.contains(other)));
+  if (choices.length !== 1) return null;
+  const numberInputs = [...row.querySelectorAll('input:not([type=hidden])')].filter(el =>
+    el !== choices[0] && !el.closest('.el-select,.ant-select') && !choices[0].contains(el));
+  return numberInputs.length === 1 && (input === choices[0] || input === numberInputs[0]) ? choices[0] : null;
+}
+
+// Constrained fields share the same source and validation in rule-based and model-assisted mappings.
+function constrainedMapping(input, detection, section, entry) {
+  const type = detection?.fieldType;
+  if (!type) return null;
+  if ((type === 'unknown' && detection.via === 'unresolved_owner') || /^highest(?:Degree|School|Major|Graduation)$/.test(type)) return { value: '' };
+  if (type === 'age') return { key:'age', value:section === 'basicInfo' ? computeAgeFromBirthDate(entry.birthDate, new Date()) : '' };
+  if (type === 'phone') return { key:'phone', value:section === 'basicInfo' ? phoneNumberForInput(input, entry.phone) : '' };
+  if (type === 'gpa') return { key: 'gpa', value: section === 'education' ? educationGpaForInput(input, entry) : '' };
+  if (type === 'idCard') {
+    return { key: 'idCard', value: section === 'basicInfo' && documentNumberTypeMatches(input, resumeDocumentType(entry)) ? entry.idCard : '' };
+  }
+  if (['country','nationality','extended:basicInfo:nationality'].includes(type)) {
+    const key = type === 'country' ? 'country' : 'nationality';
+    return { key, value: section === 'basicInfo' ? entry[key] : '' };
+  }
+  if (/^extended:patents:(applicationDate|grantDate)$/.test(type)) {
+    const key = type.split(':')[2];
+    return { key, value: section === 'patents' ? entry[key] : '' };
+  }
+  return null;
+}
+
 // 采集识别证据（来源 + 片段 + 权重），命中时随结果返回供结果面板/日志展示
 function collectFieldEvidence(element, features) {
   const evidence = [];
@@ -266,6 +385,11 @@ function detectField(element) {
   features.section = nearestSectionKind(element);
   const finish = (fieldType, via, confidence, candidates = []) => {
     if (!fieldType) return null;
+    if ((element.type === 'email' && ['fullName', 'phone', 'familyName', 'familyPhone', 'emergencyContact', 'emergencyPhone'].includes(fieldType)) ||
+        (element.type === 'tel' && ['email', 'fullName', 'familyName', 'emergencyContact'].includes(fieldType))) {
+      return { fieldType: 'unknown', via: 'ambiguous_alias', confidence: 0, candidates: [fieldType],
+        evidence: collectFieldEvidence(element, features) };
+    }
     return {
       fieldType: fieldType,
       confidence: confidence ?? FIELD_EVIDENCE_CONFIDENCE[via] ?? 0.75, candidates,
@@ -276,6 +400,22 @@ function detectField(element) {
 
   const qualifier = fieldOwnerHint(element, features);
   const referralLabel = String(features.label || features.placeholder || '').normalize('NFKC').trim();
+  if (/^(?:证件号码?|身份证号(?:码)?)$/.test(referralLabel) && documentTypeCompanion(element) === element) {
+    return finish('idCardType', 'sectionAlias');
+  }
+  const phonePart = [features.label, features.placeholder, features.name, features.id].filter(Boolean).join(' ');
+  if (acTokens.some(token => ['tel-country-code','tel-area-code','tel-extension','tel-local','tel-local-prefix','tel-local-suffix'].includes(token)) ||
+      /区号|分机|dial(?:l?ing)?[ _-]*code|(?:area|calling)[ _-]*code|(?:phone|tel)[ _-]*(?:ext(?:ension)?|prefix|suffix)|\bextension\b/i.test(phonePart) ||
+      element.type === 'tel' && /country[ _-]*code/i.test(phonePart)) {
+    return finish('unknown', 'unresolved_owner', 0);
+  }
+  if (/^(?:专利|patent)/i.test(referralLabel) || features.section === 'patent') {
+    if (/申请(?:日|时间)|filing\s*date|application\s*date/i.test(referralLabel)) return finish('extended:patents:applicationDate', 'extendedExact');
+    if (/授权(?:日|时间)|grant(?:ed)?\s*date/i.test(referralLabel)) return finish('extended:patents:grantDate', 'extendedExact');
+  }
+  if (/^(?:现居(?:住)?|居住|所在|当前居住)(?:国家|国)(?:[／/]?地区)?$|^country of residence$|^residence country$/i.test(referralLabel)) return finish('country', 'globalAlias');
+  if (/^(?:护照号(?:码)?|passport\s*(?:number|no\.?))$/i.test(referralLabel)) return finish('idCard', 'globalAlias');
+  if (unsupportedQualifiedField(referralLabel)) return finish('unknown', 'unresolved_owner', 0);
   const mentionsCode = /内推码|推荐码|伯乐码|referral\s*code/i.test(referralLabel);
   const mentionsPerson = /(?:内推人|推荐人|推荐员工|referrer)\s*(?:的?姓名|名字|name)?/i.test(referralLabel);
   if (mentionsCode && mentionsPerson && /或|\/|\bor\b/i.test(referralLabel)) return finish('unknown', 'ambiguous_alias', 0);
@@ -288,19 +428,27 @@ function detectField(element) {
     const label = features.label;
     const block = element.closest('[data-nav-id]')?.getAttribute('data-nav-id');
     if (block === 'block-practiceInfo' && label === '工作职责') return finish('workDescription', 'mokaLabel');
-    return finish(({
-      姓名: 'fullName', 手机号码: element.placeholder === '请输入手机号' ? 'phone' : null,
+    // Multi-part Moka phone controls also contain a dialing-code picker.
+    if (label === '手机号码') {
+      const box = element.closest('[class*="apply-field-"]');
+      const ownNumber = /手机|手机号|电话号码/.test(element.placeholder || '') || element.type === 'tel';
+      if ((element.placeholder || '').includes('区号') || element.tagName === 'SELECT' ||
+          isWidgetSelectTrigger(element) || (!ownNumber && box.querySelectorAll('input:not([type=hidden]),select').length > 1)) return null;
+    }
+    const mapped = {
+      姓名: 'fullName', 手机号码: 'phone',
       邮箱: 'email', 性别: 'gender', '出生日期 (年龄)': 'birthDate',
-      最高学历: 'degree', 籍贯: 'hometown', '当前所在城市（市）': 'currentCity',
+      最高学历: 'highestDegree', 籍贯: 'hometown', '当前所在城市（市）': 'currentCity',
       推荐码: 'referralCode', 学校名称: 'school', 专业名称: 'major', 学历: 'degree',
       公司名称: 'company', 职位名称: 'position', 项目名称: 'projectName',
       项目描述: 'projectDescription', 项目中职责: 'projectResponsibilities', 作品集链接: 'portfolioLinks'
-    })[label] || null, 'mokaLabel');
+    }[label];
+    if (mapped) return finish(mapped, 'mokaLabel');
   }
 
   const labelHint = String(features.label || '');
   const hint = hintKey(/起止|开始结束/.test(labelHint) && features.placeholder && /开始|结束|start|end/i.test(features.placeholder)
-    ? features.placeholder : (features.label || features.placeholder));
+    ? features.placeholder : (features.label || features.placeholder)).replace(/^请(?:输入|填写)(?:您的|你的)?/, '');
   const section = features.section;
   const rawLabel = String(features.label || '').trim();
   if (/^(?:(?:期望|预期|期待|意向|目前|当前)(?:月薪|年薪|待遇|工资|薪资|薪酬)|薪资(?:要求|期望)|(?:expected|desired|current)\s+(?:(?:monthly|annual|yearly)\s+)?salary)/i.test(rawLabel) &&

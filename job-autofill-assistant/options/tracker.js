@@ -1,7 +1,8 @@
 (() => {
 'use strict';
 const KEY = 'jobAutofillData';
-const stages = ['已收藏','已投递','筛选沟通','测评／笔试','面试中','Offer','已结束'];
+const unresolvedStage = '阶段待核实';
+const stages = ['已收藏','已投递','筛选沟通','测评／笔试','面试中','Offer','已结束',unresolvedStage];
 const interviewRounds = ['待一面','待二面','待终面'];
 const schemaVersion = 2;
 const jobTypes = ['全职', '实习', '兼职', '其他'];
@@ -9,11 +10,17 @@ const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt
 const uid = () => crypto.randomUUID();
 const dateKey = d => `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,'0')}-${String(d.getDate()).padStart(2,'0')}`;
 const today = () => dateKey(new Date());
-const stageLabel = r => r.status === '面试中' && r.interviewRound ? r.interviewRound : r.status;
+const stageLabel = r => r.status === unresolvedStage && r.legacyStatus ? r.legacyStatus + '（待核实）' :
+ r.status === '面试中' && r.interviewRound ? r.interviewRound : r.status;
 function normalize(r) {
  const old = {'在投':'已投递','笔试':'测评／笔试','面试':'面试中','挂了':'已结束', 'submitted':'已投递'};
  const known = stages.includes(r.status);
- const status = known ? r.status : interviewRounds.includes(r.status) ? '面试中' : (Object.hasOwn(old, r.status) ? old[r.status] : '已投递');
+ // Older imports used 已投递 for every unknown stage. An explicit transition is authoritative.
+ const oldFallback = r.status === '已投递' && r.legacyStatus && !Object.hasOwn(old, r.legacyStatus) &&
+   !stages.includes(r.legacyStatus) && !interviewRounds.includes(r.legacyStatus) &&
+   !r.history?.some?.(event => event?.to === r.status);
+ const status = oldFallback ? unresolvedStage : known ? r.status : interviewRounds.includes(r.status) ? '面试中' :
+   (Object.hasOwn(old, r.status) ? old[r.status] : unresolvedStage);
  const round = r.interviewRound || r.status;
  return {
    ...r,
@@ -24,7 +31,7 @@ function normalize(r) {
    interviewRound: status === '面试中' && interviewRounds.includes(round) ? round : '',
    legacyStatus: r.legacyStatus || (known ? '' : r.status || ''),
    schemaVersion,
-   confirmed: r.confirmed === true,
+   confirmed: status !== unresolvedStage && r.confirmed === true,
    archived: r.archived === true,
    history: Array.isArray(r.history) ? r.history : []
  };
@@ -32,6 +39,12 @@ function normalize(r) {
 const roleKey = record => JSON.stringify([record.company, record.position].map(value =>
  String(value ?? '').normalize('NFKC').trim().replace(/\s+/g, ' ').toLowerCase()
 ));
+function comparableOpening(a, b) {
+ return ['location','jobType','url'].every(key => {
+   const left = String(a[key] || '').trim(), right = String(b[key] || '').trim();
+   return !left || !right || left === right;
+ });
+}
 function jobLink(url) {
  try {
    const target = new URL(url);
@@ -113,7 +126,9 @@ function importPatch(old, record, clearEmpty) {
  const patch = {};
  for (const [key,raw] of csvFields.get(record) || []) {
    if (!['schemaVersion','history','id'].includes(key) && (raw !== '' || clearEmpty)) patch[key]=record[key];
+   if (key === 'confirmed' && raw !== '') patch.confirmed = raw === 'true';
  }
+ if (Object.hasOwn(patch, 'status')) patch.legacyStatus = record.legacyStatus;
  return normalize({...old,...patch});
 }
 function csvRecords(text) {
@@ -298,7 +313,8 @@ async function mount(root, route = '#tracker'){
          ${input('company', '公司', 'text', true)}${input('position', '职位', 'text', true)}
          ${input('location', '工作地点')}
          <label>职位类型<select name="jobType">${option('', r.jobType, '未指定')}${types.map(type => option(type, r.jobType)).join('')}</select></label>
-         <label>阶段<select name="status">${stages.map(stage => option(stage, r.status)).join('')}</select></label>
+         <label>阶段<select name="status">${stages.filter(stage => stage !== unresolvedStage || r.status === stage).map(stage =>
+           option(stage, r.status, stage === unresolvedStage ? stageLabel(r) : stage)).join('')}</select></label>
          ${input('date', '投递日期', 'date')}
          <label data-round>面试轮次<select name="interviewRound">${option('', r.interviewRound, '未指定')}${interviewRounds.map(round => option(round, r.interviewRound)).join('')}</select></label>
          <label data-outcome>结束原因<select name="outcome">${option('', r.outcome, '未指定')}${['未通过','主动放弃','已入职','其他'].map(outcome => option(outcome, r.outcome)).join('')}</select></label>
@@ -352,6 +368,7 @@ async function mount(root, route = '#tracker'){
          calendarCell(r[key],key==='nextEventAt')===null && !form.elements[key].dataset.dateTouched) values.set(key,r[key]);
      const next = normalize({
        ...r, ...Object.fromEntries(values), id: r.id || uid(), confirmed: values.has('confirmed'),
+       legacyStatus: values.get('status') === r.status ? r.legacyStatus : '',
        updatedAt: new Date().toISOString(), source: r.source || 'manual', history: [...(r.history || [])]
      });
      next.company = next.company.trim();
@@ -365,7 +382,7 @@ async function mount(root, route = '#tracker'){
        return;
      }
      next.profileName = profiles.find(profile => profile.id === next.profileId)?.name || (next.profileId ? r.profileName : '');
-     if (!existing && records.some(row => roleKey(row) === roleKey(next)) &&
+     if (!existing && records.some(row => roleKey(row) === roleKey(next) && comparableOpening(row, next)) &&
          !confirm('已有相同公司和职位的记录，仍创建独立记录？')) return;
      if (next.status !== '已结束') next.outcome = '';
      if (stageLabel(r) !== stageLabel(next)) next.history.push({ at: next.updatedAt, from: stageLabel(r), to: stageLabel(next) });
@@ -397,26 +414,32 @@ async function mount(root, route = '#tracker'){
      const incoming = csvRecords(await file.text());
      if (!incoming.length) throw Error('文件中没有申请记录');
      const ids = new Set();
-     const roles = new Set(records.map(roleKey));
+     const roles = new Map();
+     function openings(record) {
+       const key = roleKey(record);
+       if (!roles.has(key)) roles.set(key, []);
+       return roles.get(key);
+     }
+     records.forEach(record => openings(record).push(record));
      const existing = new Map(records.map(record => [record.id, record]));
      const preview = incoming.map(record => {
-       const key = roleKey(record);
+       const group = openings(record);
        const known = existing.get(record.id);
        const merged = known && importPatch(known,record,true);
        const changed = known ? [...csvFields.get(record).keys()].filter(key => !['schemaVersion','legacyStatus','id'].includes(key) &&
          snapshot(known[key] ?? '') !== snapshot(key==='history'? record.history : merged[key] ?? '')) : [];
        const same = known && !changed.length;
        const kind = ids.has(record.id) ? '文件内 ID 重复' : same ? '已存在' : known ? 'ID 冲突'
-         : roles.has(key) ? '同公司同职位' : '新记录';
+         : group.some(previous => comparableOpening(previous, record)) ? '同公司同职位' : '新记录';
        ids.add(record.id);
-       roles.add(key);
+       group.push(record);
        return { record, kind, changed };
      });
      const newCount = preview.filter(row => row.kind === '新记录').length;
      const d = dialog('导入预览');
      d.insertAdjacentHTML('beforeend', `<p>共 ${preview.length} 条，${newCount} 条新记录。重复和冲突默认跳过。</p>
        <div class="tracker-import-preview">${preview.map(({record,kind,changed}) =>
-         `<p><strong>${kind}</strong> ${esc(record.company)} · ${esc(record.position)}${changed.length ? ' · '+changed.map(key => esc(key)+'（'+esc(existing.get(record.id)[key] ?? '空')+' → '+esc(csvFields.get(record).get(key) || '空')+'）').join('、') : ''}</p>`).join('')}</div>
+         `<p><strong>${kind}</strong> ${[record.company,record.position,record.location,record.jobType,record.url,stageLabel(record)].filter(Boolean).map(esc).join(' · ')}${changed.length ? ' · '+changed.map(key => esc(key)+'（'+esc(existing.get(record.id)[key] ?? '空')+' → '+esc(csvFields.get(record).get(key) || '空')+'）').join('、') : ''}</p>`).join('')}</div>
        <label><input type="checkbox" data-replace> 使用文件中的记录更新同 ID 冲突</label>
        <label><input type="checkbox" data-clear> 同时清空文件中明确留空的字段（缺列始终保留）</label>
        <label><input type="checkbox" data-keep> 将同公司同职位的其他记录作为独立申请保留</label>
@@ -487,5 +510,5 @@ async function mount(root, route = '#tracker'){
    }
  }
 }
-window.YanyuTracker={mount,normalize,csvParse,csvSerialize,csvRecords,stages,readOverviewRecords,stageLabel};
+window.YanyuTracker={mount,normalize,csvParse,csvSerialize,csvRecords,stages,unresolvedStage,readOverviewRecords,stageLabel};
 })();

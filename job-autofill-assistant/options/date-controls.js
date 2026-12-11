@@ -330,11 +330,11 @@
     for(const input of document.querySelectorAll(candidates)) if(isDate(input)) enhance(input);
     refreshPending();
   }
-  api.validate = function(root = document) {
+  api.validate = function(root = document, includeCard = () => true) {
     api.error = '';
     for (const state of controls.values()) if (state.note.textContent === '结束时间不能早于开始时间') state.sync();
     for(const card of root.querySelectorAll('.item-card')) {
-      if (root === document && card.closest('.entry-draft')) continue;
+      if ((root === document && card.closest('.entry-draft')) || !includeCard(card)) continue;
       const inputs=[...card.querySelectorAll('input')];
       const start=inputs.find(i=>i.dataset.extKey==='startDate'||/(?:^|\s)(edu|work|proj)-start(?:\s|$)/.test(i.className));
       const end=inputs.find(i=>i.dataset.extKey==='endDate'||/(?:^|\s)(edu|work|proj)-end(?:\s|$)/.test(i.className));

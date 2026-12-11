@@ -5,7 +5,7 @@ import sys
 from datetime import datetime, timedelta
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from playwright.sync_api import expect, sync_playwright
+from playwright.sync_api import TimeoutError as PlaywrightTimeout, expect, sync_playwright
 ROOT=Path(__file__).resolve().parents[1]
 sys.path.insert(0,str(ROOT/'test'))
 from regression_support import EXT, demo_data, start_server
@@ -15,10 +15,20 @@ def check_browser(exe, screenshots=None):
     try:
         with TemporaryDirectory() as tmp,sync_playwright() as pw:
             ctx=pw.chromium.launch_persistent_context(tmp,executable_path=str(exe),headless=True,ignore_default_args=['--disable-extensions'],
-                args=['--enable-unsafe-extension-debugging',f'--load-extension={EXT}',f'--disable-extensions-except={EXT}'],
+                args=['--enable-unsafe-extension-debugging',f'--load-extension={EXT}'],
                 viewport={'width':1350,'height':900})
             try:
-                if not ctx.service_workers: ctx.wait_for_event('serviceworker',timeout=10000)
+                if not ctx.service_workers:
+                    try:
+                        ctx.wait_for_event('serviceworker', timeout=4000)
+                    except PlaywrightTimeout:
+                        # Installed Chrome builds can ignore --load-extension. Load the same
+                        # folder through the browser's extension testing API in this temp profile.
+                        cdp = ctx.browser.new_browser_cdp_session()
+                        extension = cdp.send('Extensions.loadUnpacked', {'path': str(EXT.resolve())})
+                        ctx.pages[0].goto('chrome-extension://' + extension['id'] + '/options/options.html')
+                        if not ctx.service_workers:
+                            ctx.wait_for_event('serviceworker', timeout=10000)
                 w=ctx.service_workers[0]
                 manifest=w.evaluate('chrome.runtime.getManifest()')
                 assert manifest['version_name']==json.loads((EXT/'manifest.json').read_text(encoding='utf-8'))['version_name']
@@ -40,15 +50,28 @@ def check_browser(exe, screenshots=None):
                 home.goto(uri+'/options/options.html#settings')
                 expect(home.locator('#page-settings')).to_contain_text(manifest['version_name'])
                 job=ctx.new_page()
-                job.route('**/acceptance-form',lambda r:r.fulfill(content_type='text/html;charset=utf-8',body='<title>本地合成申请表</title><label>姓名<input id="who"></label><label>附件<input id="file" type="file" required></label>'))
+                job.route('**/acceptance-form',lambda r:r.fulfill(content_type='text/html;charset=utf-8',body="""
+                    <title>本地合成申请表</title><form><label>姓名<input id="who"></label>
+                    <label>附件<input id="file" type="file" required></label></form>
+                    <footer><form><h2>订阅简讯</h2><label>邮箱<input id="news" type="email"></label></form></footer>
+                    <script>who.addEventListener('input',e=>{
+                      const field=e.target;setTimeout(()=>field.value='',1350)
+                    },{once:true})</script>"""))
                 job.goto(origin+'/acceptance-form')
                 panel=ctx.new_page();panel.goto(uri+'/popup/popup.html');job.bring_to_front()
                 expect(panel.locator('#pageStatus')).to_have_class('page-status is-ready')
+                panel.locator('[data-sidebar-view="quick"]').evaluate('b=>b.click()')
+                job.locator('#who').click()
+                panel.locator('#quickCandidates').get_by_role('button', name='填入姓名', exact=True).evaluate('b=>b.click()')
+                expect(panel.locator('#quickNotice')).to_contain_text('网页没有保留')
+                expect(job.locator('#who')).to_be_empty()
                 for selector in ['[data-sidebar-view="fill"]','#incrementalFillBtn']:
                     panel.locator(selector).evaluate('b=>b.click()')
                 expect(job.locator('#who')).to_have_value('合成测试')
                 expect(panel.locator('#sidebarDetails')).to_contain_text('必填附件',timeout=15000)
                 assert not job.locator('#file').input_value()
+                expect(job.locator('#news')).to_be_empty()
+                expect(panel.locator('#fillResultCounts')).to_contain_text('已填入 1 · 原值无需修改 0 · 需核对 1')
                 if screenshots: panel.screenshot(path=str(screenshots/(exe.stem+'-panel.png')))
                 print(exe.name,manifest['version_name'],'PASS',flush=True)
             finally: ctx.close()

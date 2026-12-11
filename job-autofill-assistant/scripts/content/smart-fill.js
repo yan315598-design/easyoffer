@@ -90,6 +90,7 @@ function snapshotAiQuestionFields() {
     return {
       element: el,
       owner: snapshotFieldOwner(el),
+      wrappingLabel: uniqueWrappingLabel(el),
       id: el.id || '',
       name,
       nameOrdinal,
@@ -107,6 +108,11 @@ function snapshotAiQuestionFields() {
   }).filter(Boolean);
 }
 
+function uniqueWrappingLabel(el) {
+  const label = el.closest('label');
+  return label?.control === el && label.querySelectorAll('input,select,textarea,button,[contenteditable=true]').length === 1 ? label : null;
+}
+
 function resolveAiQuestionField(ref) {
   const isUsable = el => {
     if (!el || !el.isConnected || (ref.owner && !matchesFieldOwner(el,ref.owner)) ||
@@ -120,6 +126,10 @@ function resolveAiQuestionField(ref) {
     return true;
   };
   if (ref.element?.isConnected) return isUsable(ref.element) ? ref.element : null;
+  if (!ref.id && !ref.name && ref.wrappingLabel?.isConnected) {
+    const candidate = ref.wrappingLabel.control;
+    return candidate && uniqueWrappingLabel(candidate) === ref.wrappingLabel && isUsable(candidate) ? candidate : null;
+  }
   const fields = listAiQuestionFields(false).filter(isUsable);
   const named = ref.id ? fields.filter(el => el.id === ref.id)
     : ref.name ? fields.filter(el => el.getAttribute('name') === ref.name) : [];
@@ -554,6 +564,7 @@ function tagSmartFillFieldGroups(collected) {
       widget.comboPartner = true;
       partners[0].label = `${baseLabel}·内容`;
       partners[0].comboPartner = true;
+      if (/证件号|身份证/.test(baseLabel)) partners[0].documentTypeInput = widget.el;
     }
   }
 }
@@ -680,6 +691,19 @@ function assignAiCatalog(ref, section, entry) {
   const detect = ref.el && detectField(ref.el);
   if (aiHumanField(label,detect?.fieldType)) return;
   if (detect && ['unresolved_owner','ambiguous_date','ambiguous_alias'].includes(detect.via)) return;
+  const documentPart = /证件号|身份证/.test(label) && /·(?:类型|内容)$/.test(label);
+  if (detect?.fieldType === 'idCard' || ref.documentTypeInput) {
+    ref.sourceDocumentType = resumeDocumentType(entry);
+  }
+  const constrained = documentPart ? null : constrainedMapping(ref.el, detect, section, entry);
+  if (constrained) {
+    if (constrained.value != null && String(constrained.value).trim()) {
+      const value = String(constrained.value).trim();
+      ref.aiCatalog.set(section + '.' + constrained.key, { label, value });
+      ref.sourceText = JSON.stringify([value]);
+    }
+    return;
+  }
   const known = Object.assign(Object.create(null),profileSchema[section]);
   for (const {key,label:name} of REGION_ENTRY_FIELD_DEFS[section] || []) known[key]=name;
   const standard = {
@@ -721,6 +745,8 @@ function aiMappingPayload(ref, clean = aiTextFilter({})) {
 
 function aiLocalValue(ref, path) {
   if (typeof path !== 'string' || !ref.aiCatalog?.has(path)) return null;
+  if (path === 'basicInfo.idCard' && ref.el && !documentNumberTypeMatches(ref.el, ref.sourceDocumentType,
+      ref.documentTypeInput ? [ref.documentTypeInput] : undefined)) return null;
   const value = ref.aiCatalog.get(path).value;
   if (!ref.cascadeGroupId) return value;
   if (ref.cascadeIndex !== 0) return null;

@@ -50,7 +50,14 @@
         pending.push({ ...base, when: '待核实', detail: '核对岗位信息与当前阶段' });
       }
     }
-    return tasks.sort((a, b) => a.at - b.at).concat(overdue.sort((a,b) => b.at-a.at), pending).slice(0, 3);
+    tasks.sort((a, b) => a.at - b.at);
+    overdue.sort((a,b) => b.at-a.at);
+    if (overdue.length) {
+      const endOfTomorrow = tomorrow.setHours(24, 0, 0, 0);
+      const urgent = Math.min(2, tasks.filter(task => task.at < endOfTomorrow).length);
+      tasks.splice(urgent, 0, overdue.shift());
+    }
+    return tasks.concat(overdue, pending).slice(0, 3);
   }
 
   function render(records) {
@@ -64,10 +71,11 @@
         ? { when: '日程', title: '暂无待办安排', detail: '去工作台给申请添加下一场笔试或面试时间', href: '#tracker' }
         : { when: '开始', title: '记录第一份申请', detail: '填上公司、岗位和下一场安排，这里就会出现提醒', href: '#tracker-add' }));
     }
-    const counts = tracker.stages.map(stage => active.filter(row => row.status === stage).length);
+    const stages = active.length ? tracker.stages.filter(stage => stage !== tracker.unresolvedStage ||
+      active.some(row => row.status === stage)) : [];
+    const counts = stages.map(stage => active.filter(row => row.status === stage).length);
     const largest = Math.max(1, ...counts);
     byId('home-count').textContent = active.length + ' 个岗位';
-    const stages = active.length ? tracker.stages : [];
     byId('home-stages').replaceChildren(...stages.map((stage, index) => {
       const link = element('a', '', 'home-stage');
       link.href = '#tracker-stage-' + encodeURIComponent(stage);

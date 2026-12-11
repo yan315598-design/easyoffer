@@ -15,7 +15,7 @@ async function reviewParsedResume(data) {
     ({name:'名称',description:'描述',responsibilities:'职责',achievements:'成果',default:'正文',role:'角色',score:'成绩',startDate:'开始日期',endDate:'结束日期',degree:'学历',major:'专业'}[key] || key);
   const propose = (section, title, obj, key, value) => {
     if (!has(value) || JSON.stringify(obj[key])===JSON.stringify(value)) return;
-    edits.push({section, title:title+' · '+fieldLabel(section,key), old:obj[key],value,
+    edits.push({section, title:title+' · '+fieldLabel(section,key), old:obj[key],value, target:obj, key,
       apply:()=>{obj[key]=structuredClone(value);}});
   };
   for (const section of ['basicInfo','jobIntention','commonAnswers','introTemplates']) {
@@ -37,41 +37,68 @@ async function reviewParsedResume(data) {
     if(!Array.isArray(incoming)||!incoming.length) continue;
     const rows = draft[section] = section==='skills' ? profileSkillEntries(draft) : section==='languageCertificates' ? profileLanguageEntries(draft) : draft[section] || [];
     const seen = new Set();
+    const proposals = [];
+    const claimCounts = new Map();
     for(const raw of incoming) {
       const row = Object.fromEntries(Object.entries(typeof raw==='string'?{name:raw}:raw||{}).filter(([k,v])=>k!=='id' && !k.startsWith('_') && typeof v!=='object' && has(v)));
       const primary = has(row[keys[0]]) ? keys[0] : section==='languageCertificates'
         ? ['level','language','notes'].find(k=>has(row[k])) : null;
       if (!primary) { if (Object.keys(row).length) notes.push(labels[section]+'有一条记录缺少可辨认的名称，已保留原资料'); continue; }
       const identity = compact(row[primary]), title = labels[section]+' · '+row[primary];
+      const marker = JSON.stringify(Object.entries(row).sort(([a],[b])=>a.localeCompare(b)));
+      if (seen.has(marker)) continue;
+      seen.add(marker);
       const same = rows.filter(old=>compact(old[primary])===identity);
       const matches = same.filter(old=>keys.every(k=>!has(row[k])||!has(old[k])||compact(old[k])===compact(row[k])));
-      if(matches.length>1 || (same.length && !matches.length && ['projects','familyMembers'].includes(section))) {notes.push(title+' 有相似记录，请在简历中手动核对');continue;}
-      if(!matches.length) {
-        const marker = JSON.stringify(row);
-        if(seen.has(marker)) continue;
-        seen.add(marker);
-        edits.push({section,title:'新增 '+title,old:'',value:Object.keys(row).map(k=>fieldLabel(section,k)+' '+row[k]).join('，'),
+      for (const target of matches) claimCounts.set(target, (claimCounts.get(target) || 0) + 1);
+      proposals.push({row, title, same, matches});
+    }
+    for (const {row, title, same, matches} of proposals) {
+      const target = matches.length === 1 && claimCounts.get(matches[0]) === 1 ? matches[0] : null;
+      if (!target) {
+        const ambiguous = matches.length > 0 || (same.length > 0 && ['projects','familyMembers'].includes(section));
+        edits.push({section,title:(ambiguous ? '同名记录，勾选后单独新增 ' : '新增 ')+title,old:'',confirm:ambiguous, newRow:row,
+          value:Object.keys(row).map(k=>fieldLabel(section,k)+' '+row[k]).join('，'),
           apply:()=>rows.push({...row,id:generateId()})});
       } else {
-        for(const [key,value] of Object.entries(row)) propose(section,title,matches[0],key,value);
+        for(const [key,value] of Object.entries(row)) propose(section,title,target,key,value);
       }
     }
   }
   const dlg=document.createElement('dialog');
   dlg.className='resume-parse-review';
   const node=(tag,txt)=>{const n=document.createElement(tag);n.textContent=txt;return n;};
-  dlg.append(node('h2','核对解析结果'),node('p','新资料默认选中。已有值的修改请逐项勾选。原有条目均保留。'));
+  dlg.append(node('h2','核对解析结果'),node('p','新资料默认选中。请逐项勾选已有值的修改和需要单独新增的同名记录。原有条目均保留。'));
   const box=node('div','');box.className='resume-review-list';dlg.append(box);
   for(const entry of edits) {
-    const label=node('label',''), input=document.createElement('input');input.type='checkbox';input.checked=!has(entry.old);entry.input=input;
+    const label=node('label',''), input=document.createElement('input');input.type='checkbox';input.checked=!entry.confirm&&!has(entry.old);entry.input=input;
     label.append(input,node('span',entry.title+'　'+(has(entry.old)?String(entry.old)+' → ':'')+String(entry.value)));box.append(label);
   }
   for(const note of notes) box.append(node('p',note));
   if(!edits.length) box.append(node('p','没有可以合并的新内容。'));
   const dismiss=node('button','取消'), apply=node('button','确认合并');
+  const issue=node('p','');issue.setAttribute('role','alert');issue.hidden=true;
   apply.dataset.applyParsed='';apply.disabled=!edits.length;
-  dlg.append(dismiss,apply);document.body.append(dlg);dlg.showModal();
-  const ok=await new Promise(resolve=>{dismiss.onclick=()=>dlg.close('');apply.onclick=()=>dlg.close('apply');
+  dlg.append(issue,dismiss,apply);document.body.append(dlg);dlg.showModal();
+  const ok=await new Promise(resolve=>{dismiss.onclick=()=>dlg.close('');apply.onclick=()=>{
+    const ranges = new Map();
+    for (const edit of edits) {
+      if (!edit.input.checked) continue;
+      if (edit.newRow) ranges.set(edit.newRow, edit.newRow);
+      else if (edit.key === 'startDate' || edit.key === 'endDate') {
+        const range = ranges.get(edit.target) || { ...edit.target };
+        range[edit.key] = edit.value;
+        ranges.set(edit.target, range);
+      }
+    }
+    const reversed = [...ranges.values()].find(row => profileDateRangeReversed(row.startDate, row.endDate));
+    if (reversed) {
+      issue.textContent = `勾选后的日期为 ${reversed.startDate} 至 ${reversed.endDate}，请取消勾选有误的日期或条目。`;
+      issue.hidden = false;
+      return;
+    }
+    dlg.close('apply');
+  };
     dlg.onclose=()=>resolve(dlg.returnValue==='apply');});
   dlg.remove();
   if(!ok || owner!==currentProfile?.id || seq!==aiParseRunSeq) return false;

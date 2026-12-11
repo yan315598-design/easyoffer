@@ -354,7 +354,7 @@ async function fillXhsForm(profile, options = {}) {
   const fields = items();
   const records = xhsBindings(fields, profile);
   const basic = profile.basicInfo || {};
-  const documentType = basic.idCardType || (/^(?:\d{15}|\d{17}[\dXx])$/.test(basic.idCard || '') ? '身份证' : '');
+  const documentType = resumeDocumentType(basic);
   const intro = profile.introTemplates?.default || '';
   const stars = [...intro.matchAll(/(\d+)\s*Stars\b/gi)].map(m => Number(m[1]));
   const githubLinks = [...new Set([basic.github, ...(profile.projects || []).map(p => p.projectUrl),
@@ -386,7 +386,7 @@ async function fillXhsForm(profile, options = {}) {
       const bucket = rankPercent > 0 && [5, 10, 20, 25, 50].find(n => rankPercent <= n);
       const siteKeys = {
         education: { '学校': entry.school, '专业': entry.major, '院系': entry.college, '学历': ({硕士:'硕士研究生',博士:'博士研究生'})[entry.degree] || entry.degree,
-          '成绩排名': bucket ? 'TOP' + bucket + '%' : entry.rank, 'gpa': entry.gpa, '绩点': entry.gpa },
+          '成绩排名': bucket ? 'TOP' + bucket + '%' : entry.rank },
         workExperience: { '公司': entry.company, '部门': entry.department, '职位': entry.position,
           '工作性质': entry.workType, '工作描述': [entry.description, entry.achievements].filter(Boolean).join('\n') },
         projects: { '项目名称': entry.name, '项目描述': entry.description, '项目职责': entry.responsibilities, '项目成果': entry.achievements,
@@ -394,7 +394,8 @@ async function fillXhsForm(profile, options = {}) {
         awards: { '竞赛/奖项名称': entry.name, '获奖名次': entry.rank || entry.grade,
           '获奖情况描述/链接': [entry.description, entry.url].filter(Boolean).join('\n') }
       };
-      if (Object.hasOwn(siteKeys[section] || {}, label)) values = [siteKeys[section][label]];
+      if (section === 'education' && /^(?:gpa|绩点)$/i.test(label)) values = [educationGpaForInput(inputs[0], entry)];
+      else if (Object.hasOwn(siteKeys[section] || {}, label)) values = [siteKeys[section][label]];
       else if (EXTENDED_MAPPINGS[section]?.[label] && EXTENDED_MAPPINGS[section][label] !== '__combined') values = [entry[EXTENDED_MAPPINGS[section][label]]];
     } else if (Object.hasOwn(basics, label)) values = [basics[label]];
     if (!values) continue;
@@ -1169,7 +1170,7 @@ async function fillBeisenForm(profile, options = {}) {
         let success;
         if (label === '证件号码') {
           const type = item.querySelector('.mobile-type-button .phoenix-button__content')?.textContent.trim();
-          const sourceType = basic.idCardType || (/^\d{17}[\dX]$/i.test(value) ? '身份证' : '');
+          const sourceType = resumeDocumentType(basic);
           if (type && (!sourceType || !fieldOptionEquals('证件类型', type, sourceType))) {
             record('needs_review', 'document_type_mismatch');
             continue;
@@ -1911,7 +1912,7 @@ var  EXTENDED_MAPPINGS = {
   patents: {
     '专利名称':'name', '名称':'name', '发明名称':'name', '实用新型名称':'name',
     '专利人':'inventor', '发明人':'inventor', '第一发明人':'inventor',
-    '取得日期':'date', '获得时间':'date', '申请日期':'date', '授权日期':'date',
+    '取得日期':'date', '获得时间':'date', '申请日期':'applicationDate', '授权日期':'grantDate',
     '说明':'description', '专利说明':'description', '专利描述':'description',
     '链接':'url', '专利链接':'url'
   },
@@ -1951,7 +1952,7 @@ var EXTENDED_ENTRY_ANCHOR_KEYS = {
 var EXTENDED_ENTRY_ANCHOR_TYPES = {
   education: ['school', 'major'], workExperience: ['company', 'position'], projects: ['projectName'],
   awards: ['awards', 'extended:awards:name'], familyMembers: ['familyName'], certificates: ['certificates'],
-  papers: ['paperName'], patents: ['patentName'], languageCertificates: ['extended:languageCertificates:name'],
+  papers: ['paperName','extended:papers:name'], patents: ['patentName','extended:patents:name'], languageCertificates: ['extended:languageCertificates:name'],
   campusPositions: ['extended:campusPositions:organization', 'extended:campusPositions:title'],
   campusActivities: ['extended:campusActivities:name'],
   trainings: ['extended:trainings:name']
@@ -2037,8 +2038,17 @@ function genericExtendedEntry(input, profile, section) {
       return [...card.querySelectorAll('input,textarea,select,[role="combobox"],[contenteditable="true"]')].some(hasAnchor);
     });
     const index = cards.indexOf(node);
-    if (index >= 0 && (cards.length > 1 || entries.length === 1)) return entries[index];
+    if (index >= 0 && (cards.length > 1 || entries.length === 1 && !['papers','patents'].includes(section))) return entries[index];
     node = parent;
+  }
+  if (section === 'papers' || section === 'patents') {
+    // Flat forms may put every label directly under the form, without a row wrapper.
+    const controls = [...(input.form || input.getRootNode()).querySelectorAll('input:not([type=hidden]),textarea,select')];
+    const anchors = controls.filter(hasAnchor);
+    if (anchors.length > 1) {
+      const index = anchors.filter(anchor => controls.indexOf(anchor) <= controls.indexOf(input)).length - 1;
+      return entries[index];
+    }
   }
   return entries.length === 1 ? entries[0] : undefined;
 }
@@ -2215,9 +2225,15 @@ function attachmentSlot(input) {
 }
 
 function attachmentAlreadyPresent({ input, container }) {
+  if (attachmentUploadFailed(container)) return false;
   return input.files?.length > 0 || !!input.value || Boolean(input.dataset.capybaraFileSelected) ||
     /重新上传|重新选择文件|替换文件|上传中|正在上传|上传成功/.test(container.innerText || '') ||
     Boolean(container.querySelector('.ant-upload-list-item, .el-upload-list__item, [data-file-name]:not([data-file-name=""])'));
+}
+
+function attachmentUploadFailed(container) {
+  return Boolean(container.querySelector('.ant-upload-list-item-error,.el-upload-list__item.is-fail,.el-upload-list__item.is-error,[data-upload-status="error"]')) ||
+    /(?:上传|上傳)(?:失败|失敗)|upload failed/i.test(container.innerText || '');
 }
 
 // Required attachments may have no matching résumé asset. Inspect them even in
@@ -2240,14 +2256,15 @@ function attachmentFocusAnchor(input) {
 
 function scanMissingRequiredAttachments(results, root = document) {
   for (const input of root.querySelectorAll('input[type=file]')) {
-    if (input.matches(':disabled') || input.closest('[aria-disabled=true],[inert],[id^="job-autofill-"]') || !requiredAttachment(input)) continue;
+    if (outsideApplicationScope(input) || input.matches(':disabled') || input.closest('[aria-disabled=true],[inert],[id^="job-autofill-"]') || !requiredAttachment(input)) continue;
     const slot = attachmentSlot(input);
     const container = slot?.container || input.closest('label,.ant-upload-wrapper,.el-upload') || input;
     if (!attachmentFocusAnchor(input)) continue;
     const label = slot?.label || getClosestLabelText(input) || '附件';
     if (isResumeParser(input, container, label) || results.some(row => row.element === input && row.status === 'needs_review')) continue;
     if (attachmentAlreadyPresent({input, container})) continue;
-    results.push({element: input, fieldType: slot?.kind || 'attachment', label, status: 'needs_review', reason: 'required_attachment_missing'});
+    results.push({element: input, fieldType: slot?.kind || 'attachment', label, status: 'needs_review',
+      reason: attachmentUploadFailed(container) ? 'attachment_upload_failed' : 'required_attachment_missing'});
   }
 }
 
@@ -2259,7 +2276,7 @@ async function handleResumeUpload(profile, options = {}) {
   for (const input of document.querySelectorAll('input[type="file"]')) {
     await waitForFillCheckpoint(options.task);
     throwIfFillCancelled(options.signal);
-    if (requiredAttachment(input)) continue;
+    if (outsideApplicationScope(input) || requiredAttachment(input)) continue;
     const slot = attachmentSlot(input);
     if (!slot) continue;
     const { kind, label, field, container } = slot;
@@ -2272,7 +2289,7 @@ async function handleResumeUpload(profile, options = {}) {
     const url = location.href;
     const attempts = attachmentSelections.get(owner) || new Map();
     attachmentSelections.set(owner, attempts);
-    const unavailable = () => !input.isConnected || input.matches(':disabled') || location.href !== url ||
+    const unavailable = () => !input.isConnected || outsideApplicationScope(input) || input.matches(':disabled') || location.href !== url ||
       attempts.get(key) === url || attachmentAlreadyPresent(slot);
     if (unavailable()) continue;
     const refs = kind === 'works' ? profile.attachments?.works || [] : [profile.attachments?.[kind]].filter(Boolean);

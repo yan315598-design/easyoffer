@@ -187,11 +187,31 @@ function familyResidence(info = {}) {
   };
 }
 
+function profileDateRangeReversed(start, end) {
+  const isCalendarDate = value => {
+    if (typeof value !== 'string' || !/^\d{4}-\d{2}(?:-\d{2})?$/.test(value) || value.startsWith('0000')) return false;
+    const day = value.length === 7 ? value + '-01' : value;
+    const stamp = Date.parse(day + 'T00:00:00Z');
+    return Number.isFinite(stamp) && new Date(stamp).toISOString().slice(0, 10) === day;
+  };
+  if (!isCalendarDate(start) || !isCalendarDate(end)) return false;
+  const precision = Math.min(start.length, end.length);
+  return start.slice(0, precision) > end.slice(0, precision);
+}
+
 function mergeProfile(old, updates) {
   const merged = { ...old, ...updates };
   for (const [key, value] of Object.entries(updates)) {
     if (profileListKeys.includes(key) && Array.isArray(value)) {
-      merged[key] = value.map(item => ({ ...(old[key] || []).find(previous => previous.id && previous.id === item.id), ...item }));
+      const previousItems = old[key] || [];
+      merged[key] = value.map(item => {
+        if (key === 'certificates' && typeof item === 'string') {
+          const same = previousItems.filter(previous => previous?.name === item);
+          const unique = same.length === 1 && value.filter(cert => (typeof cert === 'string' ? cert : cert.name) === item).length === 1;
+          return unique ? { ...same[0], name: item } : { name: item };
+        }
+        return { ...previousItems.find(previous => previous.id && previous.id === item.id), ...item };
+      });
     } else if (value && typeof value === 'object' && !Array.isArray(value)) {
       merged[key] = { ...old[key], ...value };
       if (key === 'basicInfo' && Object.hasOwn(value, 'homeAddress') &&

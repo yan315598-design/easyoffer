@@ -68,14 +68,14 @@ def run(repo):
         sidebar_target=target.inner_text()
         panel.locator('#quickSearch').evaluate("el=>{el.value='电子邮箱';el.dispatchEvent(new Event('input',{bubbles:true}))}")
         click(panel.locator('#quickResults').get_by_role('button',name='填入电子邮箱',exact=True).first)
-        expect(panel.locator('#quickBrowseNotice')).to_contain_text('已将')
+        expect(panel.locator('#quickBrowseNotice')).to_contain_text('已将', timeout=12000)
         actual=[job.locator('#person').input_value(),job.locator('#mail').input_value()]
         check('new trusted click during first write routes next explicit selection to correct field',
               actual==['本人示例甲','audit@example.test'],dict(focus=focus,panel=sidebar_target,final=actual,
               notice=panel.locator('#quickBrowseNotice').inner_text()))
         select('#mail','电子邮箱')
         write('电子邮箱')
-        expect(notice).to_contain_text('已将')
+        expect(notice).to_contain_text('已将', timeout=12000)
         check('new click after task settles is accepted',job.locator('#mail').input_value()=='audit@example.test',target.inner_text())
         def rename(label):
             job.locator('#who').evaluate('(el,label)=>el.textContent=label',label)

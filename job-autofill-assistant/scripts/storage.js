@@ -504,7 +504,10 @@ class StorageManager {
     const index = entries.findIndex(item => item.id === entryId);
     if (operation === 'add') {
       // The entry ID also makes a retry after a lost reply idempotent.
-      if (index < 0) entries.push({ ...fields, id: entryId });
+      if (index < 0) {
+        if (profileDateRangeReversed(fields.startDate, fields.endDate)) throw new Error('结束时间不能早于开始时间');
+        entries.push({ ...fields, id: entryId });
+      }
     } else if (index < 0) {
       if (operation === 'delete') return entries;
       throw new Error('这条经历已移除，请重新打开简历');
@@ -513,7 +516,11 @@ class StorageManager {
       if (Object.keys(fields).some(key => (entry[key] ?? '') !== previous[key] && entry[key] !== fields[key])) {
         throw new Error('此字段已在其他页面修改，请保留需要的内容并重新打开简历');
       }
-      entries[index] = { ...entry, ...fields, id: entryId };
+      const merged = { ...entry, ...fields, id: entryId };
+      if (profileDateRangeReversed(merged.startDate, merged.endDate)) {
+        throw new Error(`结束时间不能早于开始时间。当前已保存的区间为 ${entry.startDate} 至 ${entry.endDate}，请核对后保存。`);
+      }
+      entries[index] = merged;
     } else if (operation === 'delete') {
       entries.splice(index, 1);
     } else if (operation === 'move' && ['up', 'down'].includes(direction)) {
@@ -563,7 +570,16 @@ class StorageManager {
           }
         }
         updates.updatedAt = new Date().toISOString();
-        data.profiles[index] = this.normalizeProfile(mergeProfile(data.profiles[index], updates));
+        const next = this.normalizeProfile(mergeProfile(data.profiles[index], updates));
+        for (const section of ['education','workExperience','projects']) {
+          if (!Object.hasOwn(updates, section)) continue;
+          for (const row of next[section]) {
+            if (!profileDateRangeReversed(row.startDate, row.endDate)) continue;
+            const previous = data.profiles[index][section].find(item => item.id === row.id);
+            if (previous?.startDate !== row.startDate || previous?.endDate !== row.endDate) throw new Error('结束时间不能早于开始时间');
+          }
+        }
+        data.profiles[index] = next;
         await this.saveAll(data);
         console.log('[存储] 更新资料:', profileId);
         return changes ? { values: changes.map(({ path }) => path.reduce((parent,key) => parent?.[key], data.profiles[index]) ?? null) } : true;

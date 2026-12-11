@@ -28,6 +28,8 @@ let savedAiSettingsFingerprint = null;
 let pendingSettingsSave = Promise.resolve(true);
 let modelFetchSeq = 0;
 let selectedAiResumeFile = null;
+let pendingAiResumeFile = null;
+let selectedResumeAttachmentId = null;
 // 每次解析/取消都递增；旧解析完成后发现序号变了就丢弃结果，防止过期数据写入表单
 let aiParseRunSeq = 0;
 // 简历工作区状态：'overview' 为默认只读概览，其余值为 section- 后缀的模块 key
@@ -1580,6 +1582,24 @@ function bindEvents() {
   document.getElementById('deleteProfileBtn').addEventListener('click', deleteCurrentProfile);
   document.getElementById('themeToggle')?.addEventListener('click', toggleTheme);
   chrome.storage.onChanged?.addListener((changes, area) => {
+    if (area === 'local' && changes.jobAutofillData) {
+      const nextProfiles = changes.jobAutofillData.newValue?.profiles;
+      allProfiles = Array.isArray(nextProfiles) ? nextProfiles : [];
+      if (selectedResumeAttachmentId) {
+        const before = changes.jobAutofillData.oldValue?.profiles?.find(profile => profile.id === activeProfileId);
+        const after = allProfiles.find(profile => profile.id === activeProfileId);
+        if (before?.attachments?.resume?.id === selectedResumeAttachmentId &&
+            after?.attachments?.resume?.id !== selectedResumeAttachmentId) {
+          clearSelectedAiResumeFile();
+          if (after?.attachments) {
+            currentProfile.attachments = after.attachments;
+            renderAttachmentPanel();
+            updateResumeAttachmentUI(after.attachments.resume?.name, after.attachments.resume?.size);
+          }
+          setAiFileStatus('简历附件已更改。如需解析，请重新选择源文件。', 'text');
+        }
+      }
+    }
     const theme = changes.jobAutofillData?.newValue?.settings?.uiTheme;
     if (area === 'local' && (theme === 'light' || theme === 'dark')) {
       applyThemeFromSettings({ success: true, settings: { uiTheme: theme } });
@@ -1643,9 +1663,11 @@ function bindEvents() {
   const removeAttachmentBtn = document.getElementById('removeResumeFileBtn');
   if (removeAttachmentBtn) {
     removeAttachmentBtn.addEventListener('click', async () => {
-      try { await changeAttachment('deleteAttachment', 'resume', { id: currentProfile.attachments?.resume?.id }); }
+      const owner = activeProfileId;
+      const removedId = currentProfile.attachments?.resume?.id;
+      try { await changeAttachment('deleteAttachment', 'resume', { profileId: owner, id: removedId }); }
       catch (error) { showToast(error.message, 'error'); return; }
-      clearSelectedAiResumeFile();
+      if (owner === activeProfileId && selectedResumeAttachmentId === removedId) clearSelectedAiResumeFile();
     });
   }
   document.getElementById('parseTextBtn').addEventListener('click', parseResumeText);
@@ -1732,10 +1754,8 @@ function bindEvents() {
   const resumeText = document.getElementById('resumeText');
   if (resumeText) {
     resumeText.addEventListener('input', () => {
-      if (!selectedAiResumeFile) return;
-      cancelOngoingAiParse();
-      selectedAiResumeFile = null;
-      if (aiResumeFile) aiResumeFile.value = '';
+      if (!selectedAiResumeFile && !pendingAiResumeFile) return;
+      clearSelectedAiResumeFile();
       setAiFileStatus('已切换为粘贴文本模式，将直接解析下方文字。', 'text');
     });
   }
@@ -2059,7 +2079,9 @@ function debouncedSave() {
 }
 
 function saveProfile({ silent = false } = {}) {
-  if (window.YanyuDates?.validate && !window.YanyuDates.validate()) {
+  // These lists are committed through the entry editor or the parse review, each of which checks its own changes.
+  const savingCard = card => !card.parentElement.matches('#educationList,#workList,#projectList');
+  if (window.YanyuDates?.validate && !window.YanyuDates.validate(document, savingCard)) {
     if (!silent) showToast(window.YanyuDates.error, 'error');
     return Promise.resolve(false);
   }
@@ -2403,6 +2425,8 @@ function setAiFileStatus(message, state = 'selected') {
 function clearSelectedAiResumeFile({ keepStatus = false, completed = false } = {}) {
   if (!completed) cancelOngoingAiParse();
   selectedAiResumeFile = null;
+  selectedResumeAttachmentId = null;
+  pendingAiResumeFile = null;
   const input = document.getElementById('aiResumeFile');
   if (input) input.value = '';
   if (!keepStatus) setAiFileStatus('');
@@ -2425,7 +2449,7 @@ function handleAiParseProgress(progress, button) {
   if (label) label.textContent = progress.message.replace(/…$/, '');
 }
 
-function handleAiFileImport(e) {
+async function handleAiFileImport(e) {
   const file = e.target.files[0];
   e.target.value = '';
   if (!file) return;
@@ -2436,19 +2460,25 @@ function handleAiFileImport(e) {
     return;
   }
 
-  // 新简历上传时中断上一轮还在进行的解析
-  cancelOngoingAiParse();
-  selectedAiResumeFile = file;
-
-  // 自动保留源文件（用于网申页面自动上传简历附件）
-  saveAttachmentFile('resume', file).catch(error => showToast(error.message, 'error'));
-
-  document.getElementById('resumeText').value = '';
-  setAiFileStatus(
-    `已就绪：${file.name}（${formatAiFileSize(file.size)}），已自动绑定为网申简历附件；点击下方按钮即可一键解析。`,
-    'selected'
-  );
-  showToast(`已上传 ${file.name} 并保存为简历源文件`, 'success');
+  clearSelectedAiResumeFile();
+  const owner = activeProfileId;
+  pendingAiResumeFile = file;
+  setAiFileStatus(`正在保存简历附件 ${file.name}…`, 'text');
+  try {
+    const attachments = await saveAttachmentFile('resume', file, currentProfile.attachments?.resume?.id ?? null, owner);
+    if (owner !== activeProfileId || pendingAiResumeFile !== file) return;
+    selectedAiResumeFile = file;
+    selectedResumeAttachmentId = attachments.resume.id;
+    document.getElementById('resumeText').value = '';
+    setAiFileStatus(`已就绪：${file.name}（${formatAiFileSize(file.size)}），已绑定为网申简历附件。`, 'selected');
+    showToast(`已保存简历源文件 ${file.name}`, 'success');
+  } catch (error) {
+    if (owner !== activeProfileId || pendingAiResumeFile !== file) return;
+    setAiFileStatus(`${file.name} 未绑定，${error.message}。请重新选择源文件。`, 'error');
+    showToast(error.message, 'error');
+  } finally {
+    if (pendingAiResumeFile === file) pendingAiResumeFile = null;
+  }
 }
 
 function ensurePdfJs() {
@@ -2463,6 +2493,7 @@ function ensurePdfJs() {
 }
 
 async function parseResumeText() {
+  if (pendingAiResumeFile) { showToast('简历附件正在保存，请稍候', 'info'); return; }
   const resumeTextArea = document.getElementById('resumeText');
   const resumeText = resumeTextArea.value.trim();
   const resumeFile = selectedAiResumeFile;
@@ -3118,21 +3149,21 @@ async function changeAttachment(action, kind, extra) {
     renderAttachmentPanel();
     updateResumeAttachmentUI(currentProfile.attachments.resume?.name || '', currentProfile.attachments.resume?.size || 0);
   }
+  return response.attachments;
 }
 
-async function saveAttachmentFile(kind, file, replaceId) {
-  const profileId = activeProfileId;
-  if (kind !== 'works' && replaceId === undefined) replaceId = currentProfile.attachments?.[kind]?.id ?? null;
+async function saveAttachmentFile(kind, file, replaceId, profileId) {
   const dataUrl = await new Promise((resolve, reject) => {
     const reader = new FileReader();
     reader.onload = () => resolve(reader.result); reader.onerror = () => reject(reader.error); reader.readAsDataURL(file);
   });
-  await changeAttachment('saveAttachment', kind, { profileId, file: { name: file.name, size: file.size, type: file.type, dataUrl }, replaceId });
+  return changeAttachment('saveAttachment', kind, { profileId, file: { name: file.name, size: file.size, type: file.type, dataUrl }, replaceId });
 }
 
 let attachmentPanelRenderSeq = 0;
 
 function renderAttachmentPanel() {
+  const owner = activeProfileId;
   const renderSeq = ++attachmentPanelRenderSeq;
   let root = document.getElementById('attachmentPanel');
   if (!root) {
@@ -3155,7 +3186,7 @@ function renderAttachmentPanel() {
     input.hidden = true; input.setAttribute('aria-label', `上传${title}`);
     if (/Photo$/.test(kind)) input.accept = 'image/*';
     input.onchange = async () => {
-      try { for (const file of input.files) await saveAttachmentFile(kind, file); }
+      try { for (const file of input.files) await saveAttachmentFile(kind, file, kind === 'works' ? undefined : null, owner); }
       catch (error) { showToast(error.message, 'error'); }
     };
     group.append(input);
@@ -3177,13 +3208,13 @@ function renderAttachmentPanel() {
         button.setAttribute('aria-label', `${title} ${file.name}`);
         button.onclick = async () => {
           try {
-            if (action === 'delete') await changeAttachment('deleteAttachment', kind, { id: file.id });
+            if (action === 'delete') await changeAttachment('deleteAttachment', kind, { id: file.id, profileId: owner });
             else if (action === 'replace') {
               const picker = document.createElement('input'); picker.type = 'file'; picker.accept = input.accept;
-              picker.onchange = () => picker.files[0] && saveAttachmentFile(kind, picker.files[0], file.id).catch(error => showToast(error.message, 'error'));
+              picker.onchange = () => picker.files[0] && saveAttachmentFile(kind, picker.files[0], file.id, owner).catch(error => showToast(error.message, 'error'));
               picker.click();
             } else {
-              const response = await sendMessage({ action: 'getAttachment', profileId: activeProfileId, id: file.id });
+              const response = await sendMessage({ action: 'getAttachment', profileId: owner, id: file.id });
               if (!response.success) throw new Error(response.error);
               const link = document.createElement('a'); link.href = response.file.dataUrl; link.download = file.name; link.click();
             }

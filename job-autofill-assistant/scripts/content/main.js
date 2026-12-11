@@ -33,17 +33,28 @@ function getFillPageSummary() {
 function describeFillPage(count) {
   // Some resume editors start with empty repeatable sections, or just a resume attachment.
   const hasResumeForm = count > 0 || [...document.querySelectorAll('input[type="file"]')].some(node =>
-    !node.disabled && attachmentSlot(node) &&
+    !node.disabled && !outsideApplicationScope(node) && attachmentSlot(node) &&
     (isElementTrulyVisible(node) || isElementTrulyVisible(node.parentElement))) ||
     repeatModules().some(module => repeatAddControl(module, []));
-  return { fillableCount: count, hasResumeForm };
+  const summary = { fillableCount: count, hasResumeForm };
+  if (!hasResumeForm) {
+    const frames = [...document.querySelectorAll('iframe')].filter(frame => !frame.contentDocument &&
+      !outsideApplicationScope(frame) && isElementTrulyVisible(frame) && frame.getBoundingClientRect().height >= 100);
+    if (frames.length) {
+      summary.embeddedCount = frames.length;
+      if (frames.length === 1 && /^https?:\/\//i.test(frames[0].src)) summary.embeddedUrl = frames[0].src;
+    }
+  }
+  return summary;
 }
 
 function publishPageSummary(summary) {
   if (!contentMainState.sidePanelPorts?.size) return;
   summary ||= getFillPageSummary();
   if (contentMainState.lastPageSummary?.fillableCount === summary.fillableCount &&
-      contentMainState.lastPageSummary?.hasResumeForm === summary.hasResumeForm) return;
+      contentMainState.lastPageSummary?.hasResumeForm === summary.hasResumeForm &&
+      contentMainState.lastPageSummary?.embeddedCount === summary.embeddedCount &&
+      contentMainState.lastPageSummary?.embeddedUrl === summary.embeddedUrl) return;
   contentMainState.lastPageSummary = summary;
   publishSidePanel({ kind: 'pageSummary', summary });
 }
@@ -123,7 +134,7 @@ function observeFillPageSummary() {
     if (observers.has(root)) return;
     const observer = new MutationObserver(handle);
     observer.observe(root, {childList: true, subtree: true, attributes: true,
-      attributeFilter: ['disabled', 'readonly', 'hidden', 'inert', 'aria-disabled', 'class', 'style', 'type','role','aria-haspopup','contenteditable','required','aria-required']});
+      attributeFilter: ['disabled', 'readonly', 'hidden', 'inert', 'aria-hidden', 'aria-disabled', 'class', 'style', 'type','role','aria-haspopup','contenteditable','required','aria-required']});
     const loaded = event => { if (event.target.tagName === 'IFRAME') { dirty.add(event.target); removed = true; schedule(); } };
     root.addEventListener('load', loaded, true);
     observers.set(root, () => { observer.disconnect(); root.removeEventListener('load', loaded, true); });
@@ -144,9 +155,11 @@ function publishSidePanelTarget() {
   const context = sidePanelRow(selected);
   const field = context?.row.fields.find(item => item.input === selected?.el);
   const detection = field?.detection || (selected?.el.isConnected && detectField(selected.el));
+  const owned = selected?.el.isConnected && fieldOwnerHint(selected.el, getElementFeatures(selected.el));
   const target = selected?.el.isConnected && selected.url === location.href
     ? { id: selected.id, label: selected.label, kind: selected.kindName, section: context?.module.section,
         key: field?.key, row: context?.label,
+        ownerType: owned ? detection?.fieldType || 'unknown' : undefined,
         fieldType: detection?.confidence >= FIELD_WRITE_MIN_CONFIDENCE ? detection.fieldType : undefined,
         identity: context ? Object.fromEntries(repeatRowIdentity(context.module, context.row)
           .map(({ key, actual }) => [key, actual])) : undefined }
@@ -234,6 +247,7 @@ async function applySidePanelRow(request, target) {
     filled = (await settleFillWrites(writes.map(field => ({...field, valid:() => sameRecord() && root.contains(field.input) &&
       !fillTargetLabelDrifted(field.label, fillTargetLabelOf(field.input))})), task)).length;
     pending += writes.length - filled;
+    if (filled) rememberPageFillSource(request.profileId, request.url);
     return { filled, pending };
   } finally {
     finishActiveFillTask(task);
@@ -338,7 +352,7 @@ async function actOnPanelIssue(request) {
   }
   const entry = run.issueEntries.get(request.id);
   const input = entry && panelIssueField(entry);
-  if (input && entry.row.reason === 'required_attachment_missing') {
+  if (input && ['required_attachment_missing','attachment_upload_failed'].includes(entry.row.reason)) {
     const anchor = attachmentFocusAnchor(input);
     if (!anchor || request.operation !== 'locate') return {error:'请在网页选择必填附件。'};
     anchor.scrollIntoView({block:'center',inline:'nearest'});
@@ -381,6 +395,7 @@ async function actOnPanelIssue(request) {
       !controller.signal.aborted && location.href === run.url && panelIssueField(entry, entry.row.value) === input}], task);
     if (!kept.length) return {cancelled: controller.signal.aborted, error: '网页未保留本次选择，请手动核对。'};
     resolvePanelIssue(run, entry);
+    rememberPageFillSource(run.profileId, run.url);
     return {success: true};
   } finally { clearTimeout(timer); finishActiveFillTask(task); }
 }
@@ -411,6 +426,62 @@ function resolvePanelIssue(run, entry, value = entry.row.value) {
   run.completion.filledCount++;
   run.completion.revision = (run.completion.revision || 0) + 1;
   if (run.lateWrites) observeCommittedPanelWrite(run, {...entry.row,status:'filled',value}, Number(id));
+}
+
+// Job drafts use the latest retained write in this document. A pending quick write
+// is checked again when the user requests a draft during site validation.
+function pageFillSource(profileId, url) {
+  contentMainState.sourceSequence = (contentMainState.sourceSequence || 0) + 1;
+  return {profileId, url, sequence:contentMainState.sourceSequence};
+}
+
+function rememberPageFillSource(profileId, url, source = null) {
+  if (!profileId || url !== location.href) return;
+  source ||= pageFillSource(profileId, url);
+  if (!contentMainState.fillSource || source.sequence > contentMainState.fillSource.sequence) {
+    contentMainState.fillSource = source;
+  }
+}
+
+function pageFillProfileId() {
+  let latest = contentMainState.fillSource;
+  if (latest?.url !== location.href) latest = null;
+  for (const write of contentMainState.quickWrites?.values() || []) {
+    if (write.source.url === location.href && (!latest || write.source.sequence > latest.sequence) &&
+        fillWriteRetained(write)) latest = write.source;
+  }
+  return latest?.profileId || '';
+}
+
+function watchQuickField(target, request) {
+  const input = target.el;
+  const writes = contentMainState.quickWrites ||= new Map();
+  writes.get(input)?.finish('superseded');
+  const id = crypto.randomUUID();
+  const write = {id, input, value:request.value, owner:target.proof, widget:target.kind === 'widget',
+    source:pageFillSource(request.profileId, request.url), targetId:target.id};
+  const expires = Date.now() + 8000;
+  const events = new AbortController();
+  const edited = event => { if (event.isTrusted) write.finish('edited'); };
+  for (const name of ['beforeinput','input','change']) input.addEventListener(name, edited, {signal:events.signal});
+  const timer = setInterval(() => {
+    if (request.url !== location.href || !fillWriteRetained(write)) write.finish('reset');
+    else if (Date.now() >= expires) write.finish('confirmed');
+  }, 600);
+  write.finish = status => {
+    clearInterval(timer);
+    events.abort();
+    writes.delete(input);
+    write.status = status;
+    if (status === 'confirmed' || (status === 'edited' && fillWriteRetained(write))) {
+      rememberPageFillSource(request.profileId, request.url, write.source);
+    }
+    if (status !== 'confirmed' && contentMainState.lastQuickWrite === write) contentMainState.lastQuickWrite = null;
+    publishSidePanel({kind:'quickWrite', id, targetId:target.id, status});
+  };
+  writes.set(input, write);
+  contentMainState.lastQuickWrite = write;
+  return id;
 }
 
 // Keep a short window for ordinary framework rollbacks after reporting the first result.
@@ -512,7 +583,9 @@ function sidePanelTaskState() {
 function startSidePanelFill(request) {
   if (request.url !== location.href) return { success: false, error: '页面已切换，请重新选择填写页面。' };
   if (activeFillTask?.running) return { success: false, error: '已有填写任务正在进行。' };
-  if (!getFillPageSummary().hasResumeForm) return { success: false, error: '未检测到网申表单，请先进入简历填写页。' };
+  const summary = getFillPageSummary();
+  if (!summary.hasResumeForm) return { success: false, error: summary.embeddedCount
+    ? '当前页的嵌入区域无法读取，请在原页打开表单。' : '未检测到网申表单，请先进入简历填写页。' };
   if (!contentMainState.beisenResultEditListenerBound) {
     contentMainState.beisenResultEditListenerBound = true;
     const stopCheckingEditedField = event => {
@@ -565,6 +638,7 @@ function startSidePanelFill(request) {
     run.completion = { filledCount: filledCount ?? count ?? 0, cancelled, error, manualFields,
       skippedCount, reviewCount, failedCount, aiConfigured, durationMs: Math.round(performance.now() - run.startedAt), results: [] };
     run.beisenRows = [];
+    if (run.completion.filledCount) rememberPageFillSource(run.profileId, run.url);
     run.otherCounts = {filled: run.completion.filledCount, needs_review: reviewCount || 0,
       skipped_has_value: skippedCount || 0, failed: failedCount || 0};
     run.otherDetails = [];
@@ -667,7 +741,14 @@ function bindContentMessageListener() {
     }
 
     if (request.action === 'readJobPosting') {
-      sendResponse(readJobPosting());
+      sendResponse({...readJobPosting(), usedProfileId:pageFillProfileId()});
+      return false;
+    }
+
+    if (request.action === 'confirmQuickAssociation') {
+      const write = contentMainState.lastQuickWrite;
+      sendResponse({retained:Boolean(write && write.id === request.id && write.source.url === location.href &&
+        write.targetId === getFillTarget()?.id && write.status === 'confirmed' && fillWriteRetained(write))});
       return false;
     }
 
@@ -685,6 +766,7 @@ function bindContentMessageListener() {
       task.panelOwned = true;
       task.quickWriteTarget = target.el;
       fillTargetWithCopyValue(request.value, task).then(result => {
+        if (result.filled) result.writeId = watchQuickField(target, request);
         if (result.filled && issue && panelIssueField(issue, request.value) === target.el) resolvePanelIssue(run, issue, request.value);
         publishSidePanelTarget();
         sendResponse(result);

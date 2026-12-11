@@ -11,6 +11,7 @@ const Sidebar = (() => {
   let openRecord = '';
   let catalogProfileId = '';
   let previewSession = null;
+  let quickReceipt = null;
   // Only remember explicit recommendations. Hash labels/context and never store a résumé value.
   let preferenceKey = '', preferenceVersion = 0;
   const prefStore = 'easyoffer.quickMapping.v1';
@@ -26,7 +27,9 @@ const Sidebar = (() => {
     const version = ++preferenceVersion;
     preferenceKey = '';
     if (!target?.label || !tab?.url || !/^https?:/.test(tab.url) || target.partyStatus !== undefined || targetSalary()) return;
-    const key = await signature([new URL(tab.url).origin, target.section || '', target.kind, target.label]);
+    const parts = [new URL(tab.url).origin, target.section || '', target.kind, target.label];
+    if (target.ownerType) parts.push(target.ownerType);
+    const key = await signature(parts);
     if (version !== preferenceVersion) return;
     preferenceKey = key;
     drawCandidates();
@@ -110,6 +113,7 @@ const Sidebar = (() => {
   ];
 
   function clearNotices() {
+    quickReceipt = null;
     el('quickNotice').textContent = '';
     el('quickBrowseNotice').textContent = '';
   }
@@ -129,7 +133,11 @@ const Sidebar = (() => {
       const group = groups.find(g => g.title === '求职意向' && !g.copyOnly);
       return group && salary.value ? [{...group, items: [{label: target.label, val: String(salary.value), salaryForTarget: true}]}] : [];
     }
-    const labels = [target.label, FIELD_LABELS[target.fieldType]].filter(Boolean).map(fieldName);
+    // A generic phone/name label inside a contact group belongs to that person.
+    // Use the same owner-specific detection as automatic fill after a fresh click.
+    const emergency = {emergencyPhone:'紧急联系人 · 电话', emergencyContact:'紧急联系人 · 姓名', emergencyRelation:'紧急联系人 · 关系'};
+    const labels = (target.ownerType ? [emergency[target.fieldType] || FIELD_LABELS[target.fieldType]] :
+      [target.label, FIELD_LABELS[target.fieldType]]).filter(Boolean).map(fieldName);
     if (target.partyStatus !== undefined) {
       const source = politicalMembership(currentProfile?.basicInfo?.politicalStatus);
       if (!source || (target.partyStatus !== null && politicalMembership(target.partyStatus) !== source)) return [];
@@ -400,16 +408,19 @@ const Sidebar = (() => {
   async function writeValue(item, button, group) {
     const selected = target;
     const sourceTab = tab;
+    const sourceProfile = currentProfile?.id;
+    const sourceRevision = catalogRevision;
     const notice = actionNotice(button);
     clearNotices();
     button.disabled = true;
     try {
       const active = await getActiveTab();
       if (!samePage(sourceTab, active) || selected !== target || !selected) throw new Error('目标已切换，请重新点击要填写的字段。');
+      if (!sourceProfile || sourceRevision !== catalogRevision) throw new Error('简历已变化，请重新选择资料。');
       const result = await sendTabMessage(active.id, {
-        action: 'sidePanelFillField', url: active.url, targetId: selected.id, value: item.val, profileId:currentProfile?.id
+        action: 'sidePanelFillField', url: active.url, targetId: selected.id, value: item.val, profileId:sourceProfile
       }, 8000);
-      if (!samePage(sourceTab, tab)) return;
+      if (!samePage(sourceTab, tab) || sourceProfile !== currentProfile?.id) return;
       if (!target && ['target-invalid','target-removed'].includes(result?.reason)) {
         notice.textContent = '网页字段或所属记录已变化，没有填入。请重新点选目标。';
         return;
@@ -421,19 +432,52 @@ const Sidebar = (() => {
         : ['value_reset','selection_unconfirmed'].includes(result?.reason) ? '网页没有保留刚填入的值，请手动核对。'
         : result?.reason === 'validation_failed' ? '网页未接受这个值，请检查格式或字数限制。'
         : FILL_REASON_TEXT[result?.reason] || '这个字段未能填入。请重新选择字段，或复制后手动填写。';
-      if (result?.filled && preferenceKey && group && (!selected.section || selected.section === group.section)) {
+      if (result?.filled && result.writeId) {
+        quickReceipt = {id:result.writeId, notice, text:notice.textContent};
+        notice.textContent = `正在核对「${item.label}」的填入结果，请稍候。`;
+      }
+      if (quickReceipt && preferenceKey && group && (!selected.section || selected.section === group.section)) {
         const key = preferenceKey;
+        const receipt = quickReceipt;
         const remember = makeButton('在本站记住此关联', async () => {
-          if (selected.id !== target?.id || key !== preferenceKey) return;
-          await savePreference(key,group,item);
-          remember.remove();
+          if (receipt !== quickReceipt || selected.id !== target?.id || key !== preferenceKey) return;
+          try {
+            const check = await sendTabMessage(active.id, {action:'confirmQuickAssociation', id:receipt.id}, 3000);
+            if (receipt !== quickReceipt) return;
+            if (!check?.retained) {
+              finishQuickNotice({id:receipt.id, status:'reset'});
+              return;
+            }
+            await savePreference(key,group,item);
+            remember.remove();
+          } catch (error) {
+            if (receipt === quickReceipt) notice.textContent = friendlyTabError(error);
+          }
         });
+        remember.disabled = true;
+        receipt.remember = remember;
         notice.append(' ', remember);
       }
     } catch (error) {
       notice.textContent = friendlyTabError(error);
     } finally {
       button.disabled = !target || taskRunning;
+    }
+  }
+
+  function finishQuickNotice(message) {
+    const receipt = quickReceipt;
+    if (!receipt || receipt.id !== message.id) return;
+    if (message.status === 'confirmed') {
+      receipt.notice.textContent = receipt.text;
+      if (receipt.remember) {
+        receipt.remember.disabled = false;
+        receipt.notice.append(' ', receipt.remember);
+      }
+    } else {
+      receipt.notice.textContent = message.status === 'edited' ? '已在网页手动修改此字段。' :
+        message.status === 'superseded' ? '' : '网页没有保留刚填入的值，请手动核对。';
+      quickReceipt = null;
     }
   }
 
@@ -497,7 +541,7 @@ const Sidebar = (() => {
       const actions = makeElement('div', '', 'issue-actions');
       if (row.locatable) for (const [op, title] of [['locate', '定位'], ['quick', '资料速查'], ['retry', '重试此项']]) {
         if (op === 'retry' && !row.retryable) continue;
-        if (op === 'quick' && ['manual_confirmation_required','required_attachment_missing'].includes(row.reason)) continue;
+        if (op === 'quick' && ['manual_confirmation_required','required_attachment_missing','attachment_upload_failed'].includes(row.reason)) continue;
         const button = makeButton(title, async () => {
           if (taskRunning || !samePage(origin, await getActiveTab())) return;
           button.disabled = true;
@@ -629,11 +673,20 @@ const Sidebar = (() => {
     if (changedPage) {
       tab = null;
       pageSummary = null;
+      setPageStatus('checking');
       clearResult();
       resetConnection();
       hideTaskFeedback();
     }
     refreshTimer = setTimeout(() => connect(nextRevision), 80);
+  }
+
+  async function confirmFillPage(origin) {
+    if (samePage(origin, tab)) return true;
+    if (!samePage(origin, await getActiveTab())) return false;
+    clearTimeout(refreshTimer);
+    await connect(++revision);
+    return samePage(origin, tab) && samePage(origin, await getActiveTab());
   }
 
   async function connect(version) {
@@ -677,6 +730,7 @@ const Sidebar = (() => {
           setPageStatus('ready');
         }
         if (message.kind === 'target') showTarget(message.target);
+        if (message.kind === 'quickWrite') finishQuickNotice(message);
         if (message.kind === 'task') setTaskState(message);
         if (message.kind === 'regionResult' && message.count > 0) {
           showTaskFeedback('success', `选区填入完成，已写入 ${message.count} 个字段。`);
@@ -849,7 +903,7 @@ const Sidebar = (() => {
     drawCatalog();
   }
 
-  return { bind, refresh, clearResult, showDetails, rememberResult, verifyTask, isTaskRunning: () => taskRunning, profileChanged() {
+  return { bind, refresh, clearResult, showDetails, rememberResult, verifyTask, confirmFillPage, isTaskRunning: () => taskRunning, profileChanged() {
     catalogRevision++;
     if (catalogProfileId !== currentProfile?.id) {
       catalogProfileId = currentProfile?.id;

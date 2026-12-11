@@ -940,10 +940,26 @@ function isBeisenPlainText(input) {
     !input.closest('.phoenix-select') && !isWidgetSelectTrigger(input) && !isBeisenDateInput(input) && !isBeisenRegionInput(input));
 }
 
+function valueForPlainBirthMonth(target, value) {
+  if (target.type !== 'text' || !/^\d{4}\D/.test(String(value)) || !target.matches('input') ||
+      getClosestLabelText(target) !== '出生年月' ||
+      target.readOnly || target.closest('.ant-picker,.el-date-editor,.tec-date-picker,.form-item--phoenix') ||
+      /日|dd/i.test(target.placeholder || '')) return value;
+  const parts = elementDateParts(value);
+  if (!parts?.[1]) return value;
+  const format = (target.placeholder || '').toLowerCase();
+  const month = String(parts[1]).padStart(2, '0');
+  if (/yyyy年m{1,2}月/.test(format)) return parts[0] + '年' + month + '月';
+  if (/yyyymm/.test(format) || target.maxLength === 6) return String(parts[0]) + month;
+  const separator = format.match(/yyyy([/.\-])m{1,2}/)?.[1] || '-';
+  return parts[0] + separator + month;
+}
+
 // 写入单个控件。options.signal（AbortSignal）用于任务/字段级取消，组件下拉路径全程可中断。
 async function fillField(el, value, options) {
   const target = writableBox(el) || el;
-  if (!target) return false;
+  if (!target || outsideApplicationScope(target)) return false;
+  value = valueForPlainBirthMonth(target, value);
   target.removeAttribute('data-easyoffer-write-reason');
   const written = !dateControlPrecision(target) && isBeisenDateInput(target) ?
     !isIgnoredInput(target) && await fillBeisenDate(target, value, options) :
@@ -963,8 +979,29 @@ async function fillField(el, value, options) {
   return verifyFieldWrite(target, value, options?.forceWidget);
 }
 
+// A school picker may submit a separate ID instead of the visible school name.
+function selectionBusinessKey(target) {
+  if (target?.tagName !== 'INPUT' || !['text','search',''].includes(target.type || '')) return null;
+  const schoolLabel = /^(?:学校(?:名称)?|院校(?:名称)?|(?:毕业|就读)(?:学校|院校)|school(?: name)?|university(?: name)?)$/i;
+  if (!schoolLabel.test(getClosestLabelText(target)) && !/^(school|university)(name)?$/i.test(target.name || '')) return null;
+  const boundary = target.closest('fieldset,section,article,tr,[data-row-key],[data-record-id],form');
+  for (let scope = target.parentElement; scope && !scope.matches('body,html'); scope = scope.parentElement) {
+    const keys = [...scope.querySelectorAll('input[type="hidden"]')].filter(input =>
+      /(?:^|[.\[\]-])(?:school|university|institution)[_-]?(?:id|code)\]?$/i.test(input.name || input.id));
+    if (keys.length) {
+      const names = [...scope.querySelectorAll('input:not([type="hidden"])')].filter(input =>
+        input === target || schoolLabel.test(getClosestLabelText(input)));
+      return keys.length === 1 && names.length === 1 ? keys[0] : null;
+    }
+    if (scope === boundary) break;
+  }
+  return null;
+}
+
 function verifyFieldWrite(target, value, forceWidget = false) {
   if (!target?.isConnected) return target ? writeFailure(target, 'target_replaced') : false;
+  if (outsideApplicationScope(target)) return writeFailure(target, 'target_replaced');
+  value = valueForPlainBirthMonth(target, value);
   const precision = dateControlPrecision(target);
   const proof = confirmedControlWrites.get(target);
   const text = input => String(input ?? '').replace(/\r\n/g, '\n').trim();
@@ -999,6 +1036,7 @@ function verifyFieldWrite(target, value, forceWidget = false) {
     matches = text(shown) === text(value) || (proof?.wanted === String(value) && text(shown) === proof.shown);
   }
   if (!matches) return writeFailure(target, 'value_reset');
+  if (selectionBusinessKey(target)?.value.trim() === '') return writeFailure(target, 'option_not_committed');
   if (target.getAttribute('aria-invalid') === 'true' || target.validity?.valid === false ||
       target.closest('.ant-form-item-has-error, .el-form-item.is-error, .tec-form-item.is-error')) {
     target.setAttribute('data-easyoffer-write-reason', 'validation_failed');
@@ -1039,6 +1077,8 @@ async function writeFieldControl(el, value, options) {
     return fillSelectWidget(target, value, options);
   }
   if (target.readOnly || target.disabled) return false;
+  // Supported widgets commit a selection above. A plain text write cannot set this key.
+  if (selectionBusinessKey(target)) return writeFailure(target, 'option_not_committed');
   if (isBeisenDocumentInput(target)) return writeBeisenDocumentNumber(target, valueToFill, options);
   if (target.tagName === 'INPUT' && getClosestLabelText(target) === '竞赛名称') {
     return writeCompetitionName(target, valueToFill, options);
@@ -1078,6 +1118,7 @@ function isMonthControl(el) {
 }
 
 async function fillSiteControl(input, value, options) {
+  if (!input || outsideApplicationScope(input)) return false;
   if (input.closest('.ant-form-item') && isXhsForm()) return fillXhsControl(input, value, options);
   if (isBeisenForm() && /^\d{4}-\d{2}(?:-\d{2})?$/.test(String(value)) && /日期|时间|年月/.test(getClosestLabelText(input))) return fillBeisenDate(input, value, options);
   if (isBeisenRegionInput(input)) return fillBeisenRegion(input, value, options);

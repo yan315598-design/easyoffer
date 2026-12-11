@@ -137,7 +137,7 @@ function startActiveFillTask(kind, mode) {
   activeFillTask = task;
   if (task.kind === 'fill' || task.kind === 'ai') {
     restoreLegacyBeisenTextHighlights(lastFillUndo);
-    lastFillUndo = null;
+    if (lastFillUndo && lastFillUndo.url !== location.href) lastFillUndo = null;
     task.undo = new Map();
     task.url = location.href;
     if (typeof contentMainState !== 'undefined') {
@@ -218,6 +218,7 @@ function finishActiveFillTask(task) {
   task.dialogObserver?.disconnect();
   if (task.onNavigate) globalThis.navigation?.removeEventListener('currententrychange', task.onNavigate);
   if (task.undo?.size) lastFillUndo = { id: task.id, url: task.url, entries: task.undo };
+  else if (task.pageChanged) lastFillUndo = null;
   releaseFillTaskPause(task);
   task.running = false;
   if (activeFillTask === task) activeFillTask = null;
@@ -330,6 +331,7 @@ async function fillForm(profile, options) {
       const greeting = (profile.hrGreeting && profile.hrGreeting.trim()) || (profile.skills?.intro && profile.skills.intro.trim()) || generateDefaultGreeting(profile, posName, compName);
       const ok = setChatInputValue(chatInput, greeting);
       if (ok) {
+        task.pageChanged = true;
         if (typeof appLog !== 'undefined') appLog.success('content', 'fill.chat', '已自动填充 HR 打招呼语', { position: posName, greeting });
         const chatResult = { filledCount: 1, results: [], isChat: true, greeting, mode };
         if (typeof showYanyuTaskResult === 'function') showYanyuTaskResult(chatResult);
@@ -379,8 +381,7 @@ async function fillForm(profile, options) {
   const hasSeparateProjAchieve = matchedTypes.includes('projectAchievements');
   const hasSeparateTechStack = matchedTypes.includes('techStack');
   const hasSeparateWorkAchieve = matchedTypes.includes('workAchievements');
-  const profileDocumentType = profile.basicInfo?.idCardType ||
-    (/^(?:\d{15}|\d{17}[\dXx])$/.test(String(profile.basicInfo?.idCard || '').trim()) ? '身份证' : '');
+  const profileDocumentType = resumeDocumentType(profile.basicInfo);
 
   // 多段经历智能计数追踪
   let currentProjIdx = 0;
@@ -407,13 +408,7 @@ async function fillForm(profile, options) {
   const eduList = (profile.education || []).filter((item) =>
     item && [item.school, item.major, item.degree].some((value) => String(value || '').trim())
   );
-  const educationRank = item => {
-    const level = String(item.degree || item.academicDegree || '');
-    return [/中学|高中|中专/, /大专|专科/, /本科|学士/, /硕士|MBA/i, /博士/].findIndex(pattern => pattern.test(level));
-  };
-  const topRank = Math.max(...eduList.map(educationRank));
-  const highest = eduList.filter(item => educationRank(item) === topRank);
-  const highestEducation = highest.length === 1 ? highest[0] : null;
+  const highestEducation = highestEducationEntry(eduList);
   const familyList = (profile.familyMembers || []).filter((item) =>
     item && [item.name, item.relation, item.employer, item.position, item.phone, item.age, item.occupation].some((value) => String(value || '').trim())
   );
@@ -552,10 +547,10 @@ async function fillForm(profile, options) {
     } else if (fieldType === 'certificates') {
       if (seenCertificates > 0) currentCertificateIdx++;
       seenCertificates++;
-    } else if (fieldType === 'paperName') {
+    } else if (fieldType === 'paperName' || fieldType === 'extended:papers:name') {
       if (seenPaperNames > 0) currentPaperIdx++;
       seenPaperNames++;
-    } else if (fieldType === 'patentName') {
+    } else if (fieldType === 'patentName' || fieldType === 'extended:patents:name') {
       if (seenPatentNames > 0) currentPatentIdx++;
       seenPatentNames++;
     }
@@ -596,8 +591,8 @@ async function fillForm(profile, options) {
     const tableField = duoyiTableField(input);
     const family = (tableField ? duoyiFamilyEntries.get(tableField.row)?.entry : familyList[currentFamilyIdx]) || {};
     const certificate = (scoped?.section === 'certificates' ? scoped.entry : certificateList[currentCertificateIdx]) || {};
-    const paper = paperList[currentPaperIdx] || paperList[0] || {};
-    const patent = patentList[currentPatentIdx] || patentList[0] || {};
+    const paper = paperList[currentPaperIdx] || {};
+    const patent = patentList[currentPatentIdx] || {};
 
     let valueToFill = null;
     const isSelect = input.tagName.toLowerCase() === 'select';
@@ -611,6 +606,14 @@ async function fillForm(profile, options) {
         continue;
       }
       valueToFill = salary.value;
+    } else if (fieldType === 'gpa' || (binding?.module.section === 'education' && binding.key === 'gpa')) {
+      attemptedFields.add(input);
+      const record = binding ? binding.entry : edu;
+      valueToFill = educationGpaForInput(input, record);
+      if (record?.gpa && !valueToFill) {
+        results.push(fillResultEntry(input, detection, 'needs_review', 'grade_scale_unconfirmed'));
+        continue;
+      }
     } else if (binding) valueToFill = repeatFieldValue(binding.entry, binding.key);
     else switch (fieldType) {
       // 基础信息
@@ -627,7 +630,7 @@ async function fillForm(profile, options) {
         valueToFill = profile.basicInfo?.middleName;
         break;
       case 'phone':
-        valueToFill = profile.basicInfo?.phone;
+        valueToFill = phoneNumberForInput(input, profile.basicInfo?.phone);
         break;
       case 'phoneType':
         valueToFill = profile.basicInfo?.phoneType;
@@ -642,9 +645,11 @@ async function fillForm(profile, options) {
         valueToFill = profile.basicInfo?.birthDate;
         break;
       case 'idCard': {
-        const type = questionContainer(input)?.querySelector('.tec-select__input');
-        if (input.matches('.tec-input__inner') && type &&
-            !fieldOptionEquals(getClosestLabelText(input), widgetSelectCurrentValue(type), profileDocumentType)) break;
+        if (!documentNumberTypeMatches(input, profileDocumentType)) {
+          attemptedFields.add(input);
+          results.push(fillResultEntry(input, detection, 'needs_review', 'document_type_mismatch'));
+          continue;
+        }
         valueToFill = profile.basicInfo?.idCard;
         break;
       }
@@ -910,7 +915,7 @@ async function fillForm(profile, options) {
         valueToFill = profile.basicInfo?.state;
         break;
       case 'country':
-        valueToFill = profile.basicInfo?.country || profile.basicInfo?.nationality;
+        valueToFill = profile.basicInfo?.country;
         break;
       case 'zipCode':
         valueToFill = profile.basicInfo?.zipCode;
@@ -956,9 +961,6 @@ async function fillForm(profile, options) {
         break;
       case 'schoolType':
         valueToFill = edu.schoolType;
-        break;
-      case 'gpa':
-        valueToFill = edu.gpa;
         break;
       case 'rank':
         valueToFill = edu.rank;
@@ -1397,6 +1399,7 @@ async function fillForm(profile, options) {
   if (typeof showYanyuTaskResult === 'function') showYanyuTaskResult(summary);
   return summary;
   } finally {
+    if (filledCount > 0) task.pageChanged = true;
     changes?.stop();
     if (ownsTask) finishActiveFillTask(task);
     if (!task.blockingDialog) dismissOpenDropdownPanels();

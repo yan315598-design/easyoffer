@@ -299,11 +299,19 @@ function setPageStatus(state, text) {
   row.className = 'page-status is-' + state;
   const restricted = state === 'restricted';
   const empty = state === 'ready' && pageSummary?.hasResumeForm === false;
-  document.getElementById('sidebarPageActions').disabled = restricted || empty;
+  document.getElementById('sidebarPageActions').disabled = restricted || empty || state === 'checking' || state === 'recovering';
   document.getElementById('highlightBtn').disabled = restricted;
-  if (empty) text = '未检测到网申表单，请先进入简历填写页';
+  if (empty) text = pageSummary.embeddedCount ? '当前页的嵌入区域无法读取，请在原页填写' : '未检测到网申表单，请先进入简历填写页';
   else if (state === 'ready' && pageSummary?.fillableCount > 0) text = `页面已就绪 · 检测到 ${pageSummary.fillableCount} 个字段`;
   textEl.textContent = text || PAGE_STATUS_TEXT[state] || state;
+  if (empty && /^https?:\/\//i.test(pageSummary.embeddedUrl || '')) {
+    const link = document.createElement('a');
+    link.href = pageSummary.embeddedUrl;
+    link.target = '_blank';
+    link.rel = 'noopener noreferrer';
+    link.textContent = '打开嵌入页面';
+    textEl.append(' · ', link);
+  }
   if (reconnectBtn) {
     reconnectBtn.hidden = state !== 'needs-action';
   }
@@ -639,7 +647,10 @@ async function runFillTask({ btn, mode = 'full', loadingText, ai = false }) {
   btn.disabled = true;
   try {
     tab = await getActiveTab();
-    if (!Sidebar.isCurrentPage(tab)) return;
+    if (!await Sidebar.confirmFillPage(tab)) {
+      showTaskFeedback('warning', '当前填写页已切换，请在目标页面重新点击填入。');
+      return;
+    }
     const active = await new Promise(resolve => chrome.runtime.sendMessage({action:'getActiveProfile', forFilling:true},
       response => resolve(chrome.runtime.lastError ? null : response)));
     if (!active?.success || active.profile?.id !== selectedId || currentProfile?.id !== selectedId) {
@@ -948,10 +959,10 @@ async function captureCurrentJob(event, result = null) {
     if (tab.id !== active.id || tab.url !== active.url || (details && details.pageUrl !== tab.url)) {
       throw new Error('网页已经切换，请在岗位页面重新点「记录此岗位」。');
     }
-    const { pageUrl, ...fields } = details || {};
+    const { pageUrl, usedProfileId, ...fields } = details || {};
     const draft = {
       company: '', position: tab.title || '', ...fields, url: tab.url,
-      profileId: (result ? result.profileId : activeProfileId) || '', status: '已收藏', source: 'browser-preview'
+      profileId: usedProfileId || result?.profileId || activeProfileId || '', status: '已收藏', source: 'browser-preview'
     };
     const id = crypto.randomUUID();
     key = 'yanyuTrackerDraft:' + id;

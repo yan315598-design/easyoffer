@@ -144,6 +144,21 @@ def run(out):
                     panel("d.querySelector('#sidebarDetails').scrollIntoView({block:'center'})")
                     job.wait_for_timeout(120)
                     capture_panel(inspector,ext+'/popup/popup.html',out/'easyoffer-followup-panel-reviewed.png')
+                shared_form = """<meta charset=utf-8><form><div class="form-item">
+                <label for="applicant">姓名</label><input id="applicant">
+                <input id="contactPhone" placeholder="请输入手机号码">
+                <input id="contactMail" placeholder="请输入联系邮箱">
+                <input id="comment" placeholder="备注"></div></form>"""
+                job.route('**/shared-labels', lambda route: route.fulfill(
+                    content_type='text/html;charset=utf-8', body=shared_form))
+                job.goto(origin + '/shared-labels')
+                wait("d.querySelector('#pageStatus')?.classList.contains('is-ready')")
+                panel("d.querySelector('#incrementalFillBtn').click()")
+                expect(job.locator('#contactMail')).to_have_value(profile['basicInfo']['email'])
+                wait("d.querySelector('#fillResultCounts').textContent.includes('已填入 3')")
+                actual = job.locator('form input').evaluate_all('(fields) => fields.map(field => field.value)')
+                check(actual == [profile['basicInfo']['fullName'], profile['basicInfo']['phone'],
+                                 profile['basicInfo']['email'], ''], 'each shared-wrapper input keeps its own value')
             finally:
                 ctx.close()
     finally:

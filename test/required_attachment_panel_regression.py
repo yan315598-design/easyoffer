@@ -56,6 +56,21 @@ def run():
         check('user file preserved while required consent remains unresolved',
             page.locator('#attachment').evaluate("e=>e.files[0].name")=='chosen.pdf' and
             panel.locator('#sidebarDetails li').filter(has_text='需要本人确认').count()==1 and not page.locator('#agreement').is_checked())
+        # Failed server-side uploads may leave a visible filename with an empty file input.
+        page.locator('#attachment').evaluate("""input => {
+          input.value = '';
+          const notice = document.createElement('span');
+          notice.className = 'ant-upload-list-item ant-upload-list-item-error';
+          notice.textContent = 'chosen.pdf 上传失败，请重试';
+          input.after(notice);
+        }""")
+        click(panel.locator('#incrementalFillBtn'))
+        issue = panel.locator('#sidebarDetails li').filter(has_text='附件上传失败')
+        expect(issue).to_be_visible()
+        check('failed file has the same recovery path as a missing file', issue.get_by_role('button').all_text_contents() == ['定位'])
+        click(issue.get_by_role('button', name='定位'))
+        expect(page.locator('#attachment')).to_be_focused()
+        check('failed upload stays in the issue list',page.locator('#attachment').evaluate('e=>e.validity.valueMissing'))
     print(f'passed={sum(checks)} failed={len(checks)-sum(checks)}')
     return all(checks)
 

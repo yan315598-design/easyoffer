@@ -224,6 +224,7 @@ function matchRepeatRows(module, rows, entries) {
 
 function repeatAddControl(module, rows) {
   const options = [...module.root.querySelectorAll('button,[role="button"],[class*="add"]')]
+    .filter(el => !outsideApplicationScope(el))
     .filter(el => structureSafeControl(el) && /^(?:[+＋]\s*)?(?:添加|新增|add)(?:\s*(?:一条|一项|记录|条目|教育经历|实习经历|工作经历|项目经历|获奖|奖项|竞赛(?:获奖|奖励)?|证书|技能|外语|语言|家庭成员|论文|专利|培训))?$/i.test(el.textContent.trim()));
   const outer = options.filter(el => !options.some(other => other !== el && other.contains(el)));
   if (outer.length === 1) return outer[0];
